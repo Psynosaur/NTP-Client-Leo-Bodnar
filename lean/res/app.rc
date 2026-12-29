@@ -1,0 +1,37 @@
+#include <windows.h>
+
+#if defined(NTP_LEO_EXPERIMENTAL)
+#define APP_DESCRIPTION "NTP Client - Lean Win32 (Leo Experimental)"
+#define APP_ORIGINAL_FILENAME "NtpClient-LeoExperimental.exe"
+#else
+#define APP_DESCRIPTION "NTP Client - Lean Win32"
+#define APP_ORIGINAL_FILENAME "NtpClient.exe"
+#endif
+
+1 ICON "ntp.ico"
+1 RT_MANIFEST "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,6,0,0
+PRODUCTVERSION 1,6,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", APP_DESCRIPTION
+            VALUE "FileVersion", "1.6.0.0"
+            VALUE "InternalName", "NtpClient"
+            VALUE "LegalCopyright", "NTP-Client core (c) Jakub Parez; lean Windows build"
+            VALUE "OriginalFilename", APP_ORIGINAL_FILENAME
+            VALUE "ProductName", APP_DESCRIPTION
+            VALUE "ProductVersion", "1.6.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
