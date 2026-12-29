@@ -318,14 +318,26 @@ Charts shown:
 - **Receiver frequency [ppb]**: `fAcc` and clock drift;
 - **Satellites - C/N0 [dB-Hz]** bars from `NAV-SAT`.
 
-**Each plotted line has its own independently scaled y-axis, with its tick values drawn
-in that line's color.** The comparison chart therefore has three axes, and the time
-accuracy and receiver frequency charts have one axis per series. This is what lets the
-sub-ppb `fAcc` line remain readable while clock drift is around -1000 ppb, and keeps
-`tAcc` readable next to the larger pulse `qErr` range. The unit for each axis is in its
-legend label. Each axis uses nice 1/2/2.5/5 steps with up to ten ticks, always includes
-zero, and marks every scale's zero with a grey dashed baseline line so the 0 ms
-reference is visible and tellable apart from the other axes. Hovering a chart shows a crosshair with a dot
+**The comparison chart shares one y-axis and one zero baseline across all visible
+series.** The scale pools the min/max of whichever series are shown, so ticking a
+single legend entry gives that series the full resolution of the axis - the way to
+inspect the NTP offset's wiggles - while two or three visible series are compared on
+the same yardstick instead of against three separate scales. The time accuracy and
+receiver frequency charts keep one axis per series, with tick values drawn in that
+line's color, which is what lets the sub-ppb `fAcc` line remain readable while clock
+drift is around -1000 ppb and `tAcc` readable next to the larger pulse `qErr` range.
+The unit for each series is in its legend label. Every axis uses nice 1/2/2.5/5 steps
+with up to ten ticks, always includes zero, and marks zero with a grey dashed
+baseline line.
+
+Each line chart carries a **pin Y** button at the right end of its legend row:
+clicking it freezes the current scale - the min/max of the points in the selected
+window - so incoming samples never rescale the chart underneath you; click again
+to release back to automatic ranging. The NTP vs GPSDO chart additionally accepts
+fixed limits from **GPSDO & NTP sync settings -> Comparison chart Y min/max, ms**
+(INI `[SyncSettings] ComparisonAxisMinMs` / `ComparisonAxisMaxMs`): a valid pair
+outranks the pin and automatic scaling, snaps to nice ticks and always includes
+zero; while it is active the button shows a disabled `Y fixed`. Hovering a chart shows a crosshair with a dot
 and value tooltip (name, value, sample age) for every visible series; while idle, each
 series' latest reading is tagged at the right edge, so a freshly opened window shows the
 current values immediately.

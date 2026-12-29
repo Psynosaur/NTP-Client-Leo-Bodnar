@@ -9,6 +9,7 @@
 #include "chart_window.h"
 
 #include <commctrl.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <process.h>
@@ -86,6 +87,10 @@ enum : int
     IDC_SET_GPSDO_PULSE_FRESH_LABEL,
     IDC_SET_GPSDO_CAL_WINDOW_LABEL,
     IDC_SET_GPSDO_CAL_MIN_LABEL,
+    IDC_SET_COMP_MIN_EDIT,
+    IDC_SET_COMP_MAX_EDIT,
+    IDC_SET_COMP_MIN_LABEL,
+    IDC_SET_COMP_MAX_LABEL,
 };
 
 enum : int
@@ -393,11 +398,37 @@ struct ChartVisibility
     unsigned satellite = 0;
 };
 
+// One chart Y axis: value range, nice tick step and tick count, plus the label
+// colour and visibility used by the GPSDO detail charts.
+struct DetailAxisSpec
+{
+    double low = 0.0;
+    double high = 1.0;
+    double step = 0.0;   // nice tick spacing from chart_window::nice_axis_range
+    int ticks = 0;       // tick count including both ends (0 when unusable)
+    COLORREF color = kColorChartText;
+    bool visible = true;
+};
+
+// A frozen Y scale: the axis specs a chart last drew, captured when the user
+// clicks its "pin Y" button so incoming samples never rescale the chart
+// underneath them. Inactive pins fall back to automatic ranging.
+struct DetailAxisPin
+{
+    bool active = false;
+    int axis_count = 0;
+    DetailAxisSpec axes[3] = {};
+};
+
 struct LegendHitbox
 {
     RECT rect{};
     unsigned* hidden_mask = nullptr;
     unsigned bit = 0;
+    int kind = 0;                  // 0 = series visibility toggle; 1 = Y-scale pin
+    DetailAxisPin* pin = nullptr;  // kind 1: pin state toggled on click
+    const DetailAxisSpec* pin_source = nullptr;  // kind 1: axes drawn last frame
+    int pin_source_count = 0;      // kind 1: number of axes in pin_source
 };
 
 #if NTP_LEO_ENABLED
@@ -414,8 +445,26 @@ LegendHitbox g_detail_legend_hits[kMaxDetailLegendHits] = {};
 // pointer leaves the window; charts then show their latest-point tags.
 POINT g_detail_mouse{};
 bool g_detail_mouse_over = false;
+
+// Y-scale pins for the GPSDO detail charts. Each chart stores the axes it drew
+// this frame in its *_now global; the pin button copies them when engaged.
+// Comparison chart: one shared axis; accuracy and frequency: two per-series.
+DetailAxisPin g_comparison_pin;
+DetailAxisPin g_accuracy_pin;
+DetailAxisPin g_frequency_pin;
+DetailAxisSpec g_comparison_axis_now;
+DetailAxisSpec g_accuracy_axes_now[2];
+DetailAxisSpec g_frequency_axes_now[2];
 int g_detail_legend_hit_count = 0;
 #endif
+
+// Fixed Y limits for the comparison chart, from [SyncSettings]
+// ComparisonAxisMinMs / ComparisonAxisMaxMs. When a valid pair is set it
+// overrides both the pin and automatic scaling. Written by the sync settings
+// dialog and read by load/save on the same UI thread that paints the chart.
+bool g_comparison_static_set = false;
+double g_comparison_static_low = 0.0;
+double g_comparison_static_high = 0.0;
 
 bool chart_series_visible(unsigned hidden_mask, int series)
 {
@@ -557,6 +606,20 @@ DWORD g_gpsdo_sync_error = 0;
 
 NmeaMonitor g_nmea_monitor;
 NmeaState g_nmea_state;
+NmeaTelemetryHistory g_nmea_history;
+std::vector<NmeaEpoch> g_nmea_epoch_scratch;
+std::vector<NmeaComPortInfo> g_nmea_com_ports;
+int g_nmea_tab = 0;
+bool g_nmea_ui_connected = false;
+wchar_t g_nmea_saved_port[24] = {};
+HWND g_nmea_port_label = nullptr;
+HWND g_nmea_port_combo = nullptr;
+HWND g_nmea_refresh_button = nullptr;
+HWND g_nmea_connect_button = nullptr;
+HWND g_nmea_status_label = nullptr;
+HWND g_nmea_clear_button = nullptr;
+HWND g_nmea_tab_control = nullptr;
+RECT g_nmea_chart_rect{};
 #endif
 
 int DP(int pixels)
@@ -2375,7 +2438,37 @@ bool toggle_legend_at(const LegendHitbox* hits, int count, POINT point)
 {
     for (int i = 0; i < count; ++i)
     {
-        if (hits[i].hidden_mask != nullptr && PtInRect(&hits[i].rect, point))
+        if (!PtInRect(&hits[i].rect, point))
+            continue;
+        if (hits[i].kind == 1 && hits[i].pin != nullptr)
+        {
+            // Freeze the axes the chart drew last frame, or release the pin.
+            // A degenerate captured axis (no data yet) leaves the pin off.
+            DetailAxisPin& pin = *hits[i].pin;
+            if (!pin.active)
+            {
+                const int captured = std::min(hits[i].pin_source_count, 3);
+                bool usable = captured > 0;
+                for (int axis = 0; axis < captured && usable; ++axis)
+                {
+                    if (hits[i].pin_source[axis].ticks < 2)
+                        usable = false;
+                    else
+                        pin.axes[axis] = hits[i].pin_source[axis];
+                }
+                if (usable)
+                {
+                    pin.axis_count = captured;
+                    pin.active = true;
+                }
+            }
+            else
+            {
+                pin.active = false;
+            }
+            return true;
+        }
+        if (hits[i].hidden_mask != nullptr)
         {
             *hits[i].hidden_mask ^= hits[i].bit;
             save_chart_visibility();
@@ -2389,7 +2482,8 @@ bool legend_contains(const LegendHitbox* hits, int count, POINT point)
 {
     for (int i = 0; i < count; ++i)
     {
-        if (hits[i].hidden_mask != nullptr && PtInRect(&hits[i].rect, point))
+        if ((hits[i].hidden_mask != nullptr || hits[i].kind == 1) &&
+            PtInRect(&hits[i].rect, point))
             return true;
     }
     return false;
@@ -2480,6 +2574,28 @@ bool load_saved_settings()
     g_chart_window_seconds.store(std::clamp(static_cast<int>(GetPrivateProfileIntW(
         L"SyncSettings", L"ChartWindowSeconds", chart_window::kDefaultSeconds, path)),
         chart_window::kMinSeconds, chart_window::kMaxSeconds));
+    {
+        double comp_low = 0.0, comp_high = 0.0;
+        const bool has_low =
+            read_ini_double(L"SyncSettings", L"ComparisonAxisMinMs", path, comp_low);
+        const bool has_high =
+            read_ini_double(L"SyncSettings", L"ComparisonAxisMaxMs", path, comp_high);
+        if (has_low && has_high &&
+            comp_low >= -1000.0 && comp_low <= 1000.0 &&
+            comp_high >= -1000.0 && comp_high <= 1000.0 &&
+            comp_high - comp_low >= 0.001)
+        {
+            g_comparison_static_set = true;
+            g_comparison_static_low = comp_low;
+            g_comparison_static_high = comp_high;
+        }
+    }
+    {
+        wchar_t nmea_port[24] = {};
+        GetPrivateProfileStringW(L"NmeaSettings", L"PortName", L"", nmea_port, 24, path);
+        if (nmea_port[0] != L'\0')
+            std::wcscpy(g_nmea_saved_port, nmea_port);
+    }
 #endif
     g_chart_hidden.main = read_chart_visibility(path, L"MainHidden", 3);
 #if NTP_LEO_ENABLED
@@ -2552,6 +2668,18 @@ void save_sync_settings()
     WritePrivateProfileStringW(L"SyncSettings", L"GpsdoCalibrationMinSamples", value, path);
     std::swprintf(value, 64, L"%d", g_chart_window_seconds.load());
     WritePrivateProfileStringW(L"SyncSettings", L"ChartWindowSeconds", value, path);
+    if (g_comparison_static_set)
+    {
+        std::swprintf(value, 64, L"%.3f", g_comparison_static_low);
+        WritePrivateProfileStringW(L"SyncSettings", L"ComparisonAxisMinMs", value, path);
+        std::swprintf(value, 64, L"%.3f", g_comparison_static_high);
+        WritePrivateProfileStringW(L"SyncSettings", L"ComparisonAxisMaxMs", value, path);
+    }
+    else
+    {
+        WritePrivateProfileStringW(L"SyncSettings", L"ComparisonAxisMinMs", nullptr, path);
+        WritePrivateProfileStringW(L"SyncSettings", L"ComparisonAxisMaxMs", nullptr, path);
+    }
     WritePrivateProfileStringW(L"SyncSettings", L"AutoCalibratePulseLatency",
         g_pulse_auto_calibrate.load() ? L"1" : L"0", path);
     WritePrivateProfileStringW(L"SyncSettings", L"RateSteering",
@@ -3537,16 +3665,6 @@ void format_utc_full(int64_t unix_ns, wchar_t* buffer, size_t capacity)
                   utc.wMilliseconds);
 }
 
-struct DetailAxisSpec
-{
-    double low = 0.0;
-    double high = 1.0;
-    double step = 0.0;   // nice tick spacing from chart_window::nice_axis_range
-    int ticks = 0;       // tick count including both ends (0 when unusable)
-    COLORREF color = kColorChartText;
-    bool visible = true;
-};
-
 DetailPlot begin_detail_chart(HDC dc, RECT outer, const wchar_t* title, int axis_count)
 {
     FillRect(dc, &outer, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -3567,7 +3685,8 @@ DetailPlot begin_detail_chart(HDC dc, RECT outer, const wchar_t* title, int axis
 }
 
 void draw_detail_legend(HDC dc, RECT outer, const wchar_t* const* names,
-                        const COLORREF* colors, int count, unsigned* hidden_mask)
+                        const COLORREF* colors, int count, unsigned* hidden_mask,
+                        int right_reserve = 0)
 {
     int total = 0;
     for (int i = 0; i < count; ++i)
@@ -3576,7 +3695,7 @@ void draw_detail_legend(HDC dc, RECT outer, const wchar_t* const* names,
         GetTextExtentPoint32W(dc, names[i], static_cast<int>(std::wcslen(names[i])), &extent);
         total += DP(51) + extent.cx;
     }
-    int x = outer.right - DP(10) - total;
+    int x = outer.right - DP(10) - right_reserve - total;
     const int y = outer.top + DP(5);
     for (int i = 0; i < count; ++i)
     {
@@ -3602,6 +3721,38 @@ void draw_detail_legend(HDC dc, RECT outer, const wchar_t* const* names,
         }
         x += DP(51) + extent.cx;
     }
+}
+
+// Small bordered "pin Y" toggle drawn at the right end of a chart's legend row.
+// Returns its rectangle so the caller can register a click hitbox. Disabled
+// (static limits active) draws muted; the caller then skips the hitbox.
+RECT draw_detail_pin_button(HDC dc, RECT outer, const wchar_t* label,
+                            bool active, bool enabled)
+{
+    const int y = outer.top + DP(5);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, label, static_cast<int>(std::wcslen(label)), &extent);
+    const int width = extent.cx + DP(16);
+    const RECT box{outer.right - DP(10) - width, y - DP(2),
+                   outer.right - DP(7), y + DP(17)};
+    const COLORREF edge = !enabled ? RGB(70, 74, 82)
+        : (active ? kColorCompareTrace : RGB(120, 126, 136));
+    HBRUSH brush = CreateSolidBrush(RGB(14, 15, 18));
+    const HGDIOBJ old_brush = SelectObject(dc, brush);
+    FillRect(dc, &box, brush);
+    SelectObject(dc, old_brush);
+    DeleteObject(brush);
+    HPEN pen = CreatePen(PS_SOLID, 1, edge);
+    const HGDIOBJ old_pen = SelectObject(dc, pen);
+    Rectangle(dc, box.left, box.top, box.right, box.bottom);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+    SetTextColor(dc, !enabled ? kColorMuted
+                              : (active ? kColorCompareTrace : kColorChartText));
+    RECT text{box.left + DP(4), box.top, box.right - DP(4), box.bottom};
+    DrawTextW(dc, label, -1, &text,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    return box;
 }
 
 void draw_detail_center_note(HDC dc, const DetailPlot& plot, const wchar_t* text)
@@ -4064,7 +4215,22 @@ void draw_comparison_chart(HDC dc, RECT outer)
     DetailPlot plot = begin_detail_chart(dc, outer, L"NTP vs GPSDO clock offset [ms]", 2);
     static const wchar_t* names[3] = {L"NTP offset", L"GPSDO offset", L"NTP - GPSDO"};
     static const COLORREF colors[3] = {kColorNtpTrace, kColorGpsdoTrace, kColorCompareTrace};
-    draw_detail_legend(dc, outer, names, colors, 3, &g_chart_hidden.comparison);
+    const bool static_limits = g_comparison_static_set;
+    const wchar_t* pin_label = static_limits
+        ? L"Y fixed" : (g_comparison_pin.active ? L"pinned" : L"pin Y");
+    SIZE pin_extent{};
+    GetTextExtentPoint32W(dc, pin_label, static_cast<int>(std::wcslen(pin_label)),
+                          &pin_extent);
+    draw_detail_legend(dc, outer, names, colors, 3, &g_chart_hidden.comparison,
+                       pin_extent.cx + DP(16) + DP(10));
+    const RECT pin_rect = draw_detail_pin_button(dc, outer, pin_label,
+                                                 g_comparison_pin.active, !static_limits);
+    if (!static_limits && g_detail_legend_hit_count < kMaxDetailLegendHits)
+    {
+        g_detail_legend_hits[g_detail_legend_hit_count++] = LegendHitbox{
+            pin_rect, nullptr, 0, 1, &g_comparison_pin,
+            &g_comparison_axis_now, 1};
+    }
 
     const chart_window::Span window = visible_chart_window();
     if (!window.has_data)
@@ -4184,13 +4350,32 @@ void draw_comparison_chart(HDC dc, RECT outer)
     pool_series(gps_values, series_visible[1]);
     pool_series(diff_values, series_visible[2]);
 
-    DetailAxisSpec axis;
-    axis.color = kColorChartText;   // shared scale: neutral label colour
-    axis.visible = true;
-    if (pooled)
-        axis.ticks = chart_window::nice_axis_range(pool_min, pool_max, 8,
-                                                   axis.low, axis.high, axis.step);
-    draw_detail_axes(dc, plot, &axis, 1);
+    // Axis priority: fixed limits from the settings dialog, then a pinned
+    // scale, then the automatic pooled range of the visible series.
+    DetailAxisSpec shared_axis;
+    shared_axis.color = kColorChartText;   // shared scale: neutral label colour
+    shared_axis.visible = true;
+    if (static_limits)
+    {
+        shared_axis.ticks = chart_window::nice_axis_range(
+            g_comparison_static_low, g_comparison_static_high, 8,
+            shared_axis.low, shared_axis.high, shared_axis.step);
+    }
+    else if (g_comparison_pin.active && g_comparison_pin.axis_count >= 1 &&
+             g_comparison_pin.axes[0].ticks >= 2)
+    {
+        shared_axis = g_comparison_pin.axes[0];
+        shared_axis.color = kColorChartText;
+        shared_axis.visible = true;
+    }
+    else if (pooled)
+    {
+        shared_axis.ticks = chart_window::nice_axis_range(pool_min, pool_max, 8,
+                                                          shared_axis.low, shared_axis.high,
+                                                          shared_axis.step);
+    }
+    g_comparison_axis_now = shared_axis;   // frozen into the pin on the next click
+    draw_detail_axes(dc, plot, &shared_axis, 1);
 
     auto set_y = [&](std::vector<POINT>& points, const std::vector<double>& series_values,
                      const DetailAxisSpec& axis)
@@ -4202,9 +4387,9 @@ void draw_comparison_chart(HDC dc, RECT outer)
                 fraction * (plot.bottom - plot.top)));
         }
     };
-    set_y(ntp_points, ntp_values, axis);
-    set_y(gps_points, gps_values, axis);
-    set_y(diff_points, diff_values, axis);
+    set_y(ntp_points, ntp_values, shared_axis);
+    set_y(gps_points, gps_values, shared_axis);
+    set_y(diff_points, diff_values, shared_axis);
     if (series_visible[0])
         draw_detail_series(dc, plot, ntp_points, kColorNtpTrace);
     if (series_visible[1])
@@ -4277,13 +4462,27 @@ void draw_comparison_chart(HDC dc, RECT outer)
 void draw_gps_history_chart(HDC dc, RECT outer, const wchar_t* title,
                             const wchar_t* series0_name, const wchar_t* series1_name,
                             int series0, int series1, COLORREF color0, COLORREF color1,
-                            unsigned* hidden_mask, const wchar_t* value_format)
+                            unsigned* hidden_mask, const wchar_t* value_format,
+                            DetailAxisPin* pin, DetailAxisSpec* axes_now)
 {
     const int old_state = SaveDC(dc);
     DetailPlot plot = begin_detail_chart(dc, outer, title, 2);
     const wchar_t* names[2] = {series0_name, series1_name};
     const COLORREF colors[2] = {color0, color1};
-    draw_detail_legend(dc, outer, names, colors, 2, hidden_mask);
+    const wchar_t* pin_label = (pin != nullptr && pin->active) ? L"pinned" : L"pin Y";
+    SIZE pin_extent{};
+    GetTextExtentPoint32W(dc, pin_label, static_cast<int>(std::wcslen(pin_label)),
+                          &pin_extent);
+    draw_detail_legend(dc, outer, names, colors, 2, hidden_mask,
+                       pin_extent.cx + DP(16) + DP(10));
+    const RECT pin_rect = draw_detail_pin_button(dc, outer, pin_label,
+                                                 pin != nullptr && pin->active, true);
+    if (pin != nullptr && axes_now != nullptr &&
+        g_detail_legend_hit_count < kMaxDetailLegendHits)
+    {
+        g_detail_legend_hits[g_detail_legend_hit_count++] = LegendHitbox{
+            pin_rect, nullptr, 0, 1, pin, axes_now, 2};
+    }
     if (g_gps_history.empty())
     {
         draw_detail_center_note(dc, plot, L"Waiting for GPSDO time samples...");
@@ -4335,6 +4534,17 @@ void draw_gps_history_chart(HDC dc, RECT outer, const wchar_t* title,
         *std::min_element(values1.begin(), values1.end()),
         *std::max_element(values1.begin(), values1.end()),
         8, axes[1].low, axes[1].high, axes[1].step);
+    if (pin != nullptr && pin->active && pin->axis_count >= 2 &&
+        pin->axes[0].ticks >= 2 && pin->axes[1].ticks >= 2)
+    {
+        axes[0] = pin->axes[0];
+        axes[1] = pin->axes[1];
+    }
+    if (axes_now != nullptr)
+    {
+        axes_now[0] = axes[0];
+        axes_now[1] = axes[1];
+    }
     draw_detail_axes(dc, plot, axes, 2);
 
     const double denominator = static_cast<double>(
@@ -4500,11 +4710,11 @@ void draw_gps_details_page(HDC dc, int width, int height)
     draw_gps_history_chart(dc, accuracy, L"GPS time accuracy [ns]",
                            L"tAcc [ns]", L"qErr [ns]", 0, 1,
                            kColorNtpTrace, kColorGpsdoTrace, &g_chart_hidden.accuracy,
-                           L"%+.1f ns");
+                           L"%+.1f ns", &g_accuracy_pin, g_accuracy_axes_now);
     draw_gps_history_chart(dc, frequency, L"Receiver frequency [ppb]",
                            L"freq acc [ppb]", L"clock drift [ppb]", 2, 3,
                            kColorNtpTrace, kColorCompareTrace, &g_chart_hidden.frequency,
-                           L"%+.2f ppb");
+                           L"%+.2f ppb", &g_frequency_pin, g_frequency_axes_now);
     y = accuracy.bottom + gap;
     RECT satellites{margin, y, width - margin, height - margin - DP(26)};
     draw_satellite_chart(dc, satellites);
@@ -4678,7 +4888,228 @@ void show_gps_details_window(HWND owner)
     }
 }
 
+// ---------------------------------------------------------------------------
+// NMEA 0183 monitor window: manual COM port selection, Connect/Disconnect
+// controls, and native diagnostic charts fed by the sealed-epoch telemetry
+// history. This path stays strictly monitor-only: nothing here touches the
+// UBX HID reader, the TIM-TP pulse discipline or the NTP logic.
+// ---------------------------------------------------------------------------
+
+enum : int
+{
+    IDC_NMEA_PORT_LABEL = 4201,
+    IDC_NMEA_PORT_COMBO,
+    IDC_NMEA_REFRESH_BUTTON,
+    IDC_NMEA_CONNECT_BUTTON,
+    IDC_NMEA_STATUS_LABEL,
+    IDC_NMEA_CLEAR_BUTTON,
+    IDC_NMEA_TAB_CONTROL,
+};
+
+enum : int
+{
+    NMEA_TAB_STATS = 0,
+    NMEA_TAB_SKYPLOT,
+    NMEA_TAB_CN0,
+    NMEA_TAB_DOP,
+    NMEA_TAB_POSITION,
+    NMEA_TAB_LATENCY,
+    NMEA_TAB_COUNT
+};
+
 void nmea_monitor_callback(void* context, const NmeaState& state, unsigned events);
+
+// Constellation colors shared by every NMEA chart.
+constexpr COLORREF kNmeaColorGp = RGB(79, 195, 247);
+constexpr COLORREF kNmeaColorGl = RGB(255, 138, 101);
+constexpr COLORREF kNmeaColorGa = RGB(255, 213, 79);
+constexpr COLORREF kNmeaColorGb = RGB(240, 98, 146);
+constexpr COLORREF kNmeaColorGi = RGB(174, 213, 129);
+constexpr COLORREF kNmeaColorGq = RGB(126, 87, 194);
+constexpr COLORREF kNmeaColorGn = RGB(207, 216, 220);
+constexpr COLORREF kNmeaColorOther = RGB(158, 158, 158);
+constexpr double kNmeaPi = 3.14159265358979323846;
+
+COLORREF nmea_talker_color(const char* talker)
+{
+    if (talker == nullptr || talker[0] != 'G')
+        return kNmeaColorOther;
+    switch (talker[1])
+    {
+    case 'P':
+        return kNmeaColorGp;
+    case 'L':
+        return kNmeaColorGl;
+    case 'A':
+        return kNmeaColorGa;
+    case 'B':
+        return kNmeaColorGb;
+    case 'I':
+        return kNmeaColorGi;
+    case 'Q':
+        return kNmeaColorGq;
+    case 'N':
+        return kNmeaColorGn;
+    default:
+        return kNmeaColorOther;
+    }
+}
+
+// Maps a two-letter talker to a legend slot index (0 = GP ... 6 = GN), or -1.
+int nmea_talker_legend_slot(const char* talker)
+{
+    if (talker == nullptr || talker[0] != 'G')
+        return -1;
+    switch (talker[1])
+    {
+    case 'P':
+        return 0;
+    case 'L':
+        return 1;
+    case 'A':
+        return 2;
+    case 'B':
+        return 3;
+    case 'I':
+        return 4;
+    case 'Q':
+        return 5;
+    case 'N':
+        return 6;
+    default:
+        return -1;
+    }
+}
+
+// Copies the retained epochs (oldest first) into the UI scratch vector. Paint
+// path only; the vector keeps its storage between refreshes so a full hour of
+// epochs is not re-allocated on every 250 ms repaint.
+void nmea_refresh_epoch_snapshot()
+{
+    const int capacity = g_nmea_history.size();
+    if (capacity <= 0)
+    {
+        g_nmea_epoch_scratch.clear();
+        return;
+    }
+    if (static_cast<size_t>(capacity) > g_nmea_epoch_scratch.size())
+        g_nmea_epoch_scratch.resize(static_cast<size_t>(capacity));
+    g_nmea_history.copy_oldest(g_nmea_epoch_scratch.data(), capacity);
+}
+
+const wchar_t* nmea_selected_port_name()
+{
+    if (g_nmea_port_combo == nullptr)
+        return nullptr;
+    const int index = ComboBox_GetCurSel(g_nmea_port_combo);
+    if (index < 0 || static_cast<size_t>(index) >= g_nmea_com_ports.size())
+        return nullptr;
+    return g_nmea_com_ports[static_cast<size_t>(index)].name;
+}
+
+void save_nmea_settings(const wchar_t* port)
+{
+    wchar_t path[400] = {};
+    if (!settings_ini_path(path, 400) || port == nullptr || port[0] == L'\0')
+        return;
+    WritePrivateProfileStringW(L"NmeaSettings", L"PortName", port, path);
+}
+
+// Rebuilds the port dropdown. "preferred" (a COM name such as "COM4") wins;
+// otherwise the Leo Bodnar Mini is pre-selected, then the first port.
+void nmea_populate_port_combo(const wchar_t* preferred)
+{
+    if (g_nmea_port_combo == nullptr)
+        return;
+    NmeaComPortInfo ports[64];
+    const int count = nmea_enumerate_com_ports(ports, 64);
+    g_nmea_com_ports.assign(ports, ports + count);
+    ComboBox_ResetContent(g_nmea_port_combo);
+    int selected = -1;
+    int leo_selected = -1;
+    for (int i = 0; i < count; ++i)
+    {
+        wchar_t label[256] = {};
+        if (ports[i].label[0] != L'\0')
+        {
+            if (ports[i].leo_bodnar)
+                std::swprintf(label, 256, L"%ls  -  %ls  [Leo Bodnar Mini]",
+                              ports[i].name, ports[i].label);
+            else
+                std::swprintf(label, 256, L"%ls  -  %ls", ports[i].name, ports[i].label);
+        }
+        else
+        {
+            std::swprintf(label, 256, ports[i].leo_bodnar
+                ? L"%ls  [Leo Bodnar Mini]" : L"%ls", ports[i].name);
+        }
+        const int index = ComboBox_AddString(g_nmea_port_combo, label);
+        if (index == CB_ERR)
+            break;
+        if (ports[i].leo_bodnar && leo_selected < 0)
+            leo_selected = index;
+        if (preferred != nullptr && preferred[0] != L'\0' &&
+            std::wcscmp(preferred, ports[i].name) == 0)
+            selected = index;
+    }
+    if (selected < 0 && leo_selected >= 0)
+        selected = leo_selected;
+    if (selected < 0 && count > 0)
+        selected = 0;
+    if (selected >= 0)
+        ComboBox_SetCurSel(g_nmea_port_combo, selected);
+}
+
+void nmea_set_connection_ui(bool connected, const wchar_t* status)
+{
+    g_nmea_ui_connected = connected;
+    if (g_nmea_port_combo != nullptr)
+        EnableWindow(g_nmea_port_combo, !connected);
+    if (g_nmea_refresh_button != nullptr)
+        EnableWindow(g_nmea_refresh_button, !connected);
+    if (g_nmea_connect_button != nullptr)
+    {
+        SetWindowTextW(g_nmea_connect_button, connected ? L"Disconnect" : L"Connect");
+        EnableWindow(g_nmea_connect_button, TRUE);
+    }
+    if (g_nmea_clear_button != nullptr)
+        EnableWindow(g_nmea_clear_button, TRUE);
+    if (g_nmea_status_label != nullptr && status != nullptr)
+        SetWindowTextW(g_nmea_status_label, status);
+    if (g_nmea_details_hwnd != nullptr)
+        InvalidateRect(g_nmea_details_hwnd, nullptr, FALSE);
+}
+
+void nmea_connect_clicked()
+{
+    const wchar_t* port = nmea_selected_port_name();
+    if (port == nullptr || port[0] == L'\0')
+    {
+        nmea_set_connection_ui(false, L"No COM port selected - click Refresh and choose a port.");
+        return;
+    }
+    if (g_nmea_monitor.is_running())
+        g_nmea_monitor.stop();
+    NmeaMonitorOptions options;
+    std::wcscpy(options.port, port);
+    options.history = &g_nmea_history;
+    if (!g_nmea_monitor.start(nmea_monitor_callback, nullptr, options))
+    {
+        nmea_set_connection_ui(false, L"Could not start the NMEA reader thread.");
+        return;
+    }
+    save_nmea_settings(port);
+    wchar_t message[160] = {};
+    std::swprintf(message, 160, L"Connecting to %ls...", port);
+    nmea_set_connection_ui(true, message);
+}
+
+void nmea_disconnect_clicked()
+{
+    g_nmea_monitor.stop();
+    nmea_set_connection_ui(false,
+        L"Disconnected. Choose a COM port and click Connect to resume monitoring.");
+}
 
 void format_nmea_age(uint64_t tick, uint64_t now, wchar_t* text, size_t capacity) noexcept
 {
@@ -4698,16 +5129,1135 @@ void draw_nmea_stat_line(HDC dc, int x, int y, int width, const wchar_t* text,
     draw_gps_stat_line(dc, x, y, width, text, font, color);
 }
 
-void draw_nmea_stats_page(HDC dc, int width, int height)
+// ---------------------------------------------------------------------------
+// Chart helpers. All charts share the dark chart background, the small chart
+// font and nice axis ranges, mirroring the GPSDO detail window's look.
+// ---------------------------------------------------------------------------
+
+// Nice axis range that does NOT force zero into the range (unlike
+// chart_window::nice_axis_range); used for altitude drift and DOP where a
+// zero baseline would waste half of the plot.
+int nmea_nice_range(double data_low, double data_high, int target_divisions,
+                    double& low, double& high, double& step)
 {
-    RECT client{0, 0, width, height};
+    low = 0.0;
+    high = 0.0;
+    step = 0.0;
+    if (!std::isfinite(data_low) || !std::isfinite(data_high) || data_high < data_low)
+        return 0;
+    if (data_high - data_low < 1e-12)
+    {
+        data_low -= 0.5;
+        data_high += 0.5;
+    }
+    int target = target_divisions;
+    if (target < 2)
+        target = 2;
+    for (;;)
+    {
+        const double raw = (data_high - data_low) / static_cast<double>(target);
+        const double magnitude = std::pow(10.0, std::floor(std::log10(raw)));
+        const double normalized = raw / magnitude;
+        double multiplier = 10.0;
+        if (normalized <= 1.0)
+            multiplier = 1.0;
+        else if (normalized <= 2.0)
+            multiplier = 2.0;
+        else if (normalized <= 2.5)
+            multiplier = 2.5;
+        else if (normalized <= 5.0)
+            multiplier = 5.0;
+        step = multiplier * magnitude;
+        low = std::floor(data_low / step) * step;
+        high = std::ceil(data_high / step) * step;
+        if (high <= low)
+            high = low + step;
+        const int ticks = static_cast<int>(std::lround((high - low) / step)) + 1;
+        if (ticks <= 10 || target <= 2)
+            return ticks;
+        --target;
+    }
+}
+
+double nmea_percentile(const std::vector<double>& sorted, double fraction)
+{
+    if (sorted.empty())
+        return 0.0;
+    const double rank = fraction * static_cast<double>(sorted.size() - 1);
+    const size_t lo = static_cast<size_t>(std::floor(rank));
+    const size_t hi = static_cast<size_t>(std::ceil(rank));
+    const double weight = rank - static_cast<double>(lo);
+    return sorted[lo] * (1.0 - weight) + sorted[hi] * weight;
+}
+
+double nmea_median_of(std::vector<double> values)
+{
+    if (values.empty())
+        return 0.0;
+    std::sort(values.begin(), values.end());
+    return nmea_percentile(values, 0.5);
+}
+
+void nmea_plot_background(HDC dc, const RECT& rect)
+{
+    HBRUSH brush = CreateSolidBrush(kColorChartBackground);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+void nmea_plot_frame(HDC dc, const RECT& rect)
+{
+    HPEN pen = CreatePen(PS_SOLID, 1, kColorGrid);
+    const HGDIOBJ old_pen = SelectObject(dc, pen);
+    const HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+int nmea_axis_decimals(double step)
+{
+    if (step >= 1.0 - 1e-9 && std::fabs(step - std::round(step)) < 1e-9)
+        return 0;
+    if (std::fabs(step * 10.0 - std::round(step * 10.0)) < 1e-9)
+        return 1;
+    return 2;
+}
+
+// Horizontal grid lines plus right-aligned value labels for [low, high].
+void nmea_draw_y_grid(HDC dc, const RECT& plot, double low, double high,
+                      double step, int ticks)
+{
+    if (ticks <= 0 || high <= low)
+        return;
+    const int decimals = nmea_axis_decimals(step);
+    wchar_t label[24] = {};
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kColorChartText);
+    for (int i = 0; i < ticks; ++i)
+    {
+        const double value = low + step * static_cast<double>(i);
+        const int y = plot.bottom - static_cast<int>(std::lround(
+            (value - low) / (high - low) * static_cast<double>(plot.bottom - plot.top)));
+        if (i > 0 && i < ticks - 1)
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, kColorGrid);
+            const HGDIOBJ old_pen = SelectObject(dc, pen);
+            MoveToEx(dc, plot.left, y, nullptr);
+            LineTo(dc, plot.right, y);
+            SelectObject(dc, old_pen);
+            DeleteObject(pen);
+        }
+        std::swprintf(label, 24, L"%.*f", decimals, value);
+        RECT box{plot.left - DP(50), y - DP(8), plot.left - DP(4), y + DP(8)};
+        DrawTextW(dc, label, -1, &box, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    if (low < 0.0 && high > 0.0)
+    {
+        const int zero_y = plot.bottom - static_cast<int>(std::lround(
+            (0.0 - low) / (high - low) * static_cast<double>(plot.bottom - plot.top)));
+        HPEN pen = CreatePen(PS_SOLID, 1, kColorZeroBaseline);
+        const HGDIOBJ old_pen = SelectObject(dc, pen);
+        MoveToEx(dc, plot.left, zero_y, nullptr);
+        LineTo(dc, plot.right, zero_y);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    }
+}
+
+void nmea_format_seconds(double seconds, wchar_t* buffer, size_t capacity)
+{
+    if (buffer == nullptr || capacity == 0)
+        return;
+    if (seconds < 0.0)
+        seconds = 0.0;
+    const long long total = static_cast<long long>(seconds + 0.5);
+    if (total < 3600)
+        std::swprintf(buffer, capacity, L"%lld:%02lld", total / 60, total % 60);
+    else
+        std::swprintf(buffer, capacity, L"%lld:%02lld:%02lld",
+                      total / 3600, (total % 3600) / 60, total % 60);
+}
+
+// Seven evenly spaced elapsed-time labels below a time plot.
+void nmea_draw_x_time_labels(HDC dc, const RECT& plot, double t0, double t1)
+{
+    if (t1 <= t0)
+        return;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kColorChartText);
+    wchar_t label[32] = {};
+    for (int i = 0; i <= 6; ++i)
+    {
+        const double t = t0 + (t1 - t0) * static_cast<double>(i) / 6.0;
+        const int x = plot.left + static_cast<int>(std::lround(
+            static_cast<double>(i) / 6.0 * static_cast<double>(plot.right - plot.left)));
+        nmea_format_seconds(t - t0, label, 32);
+        RECT box{x - DP(32), plot.bottom + DP(3), x + DP(32), plot.bottom + DP(18)};
+        DrawTextW(dc, label, -1, &box, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+struct NmeaTimeAxis
+{
+    bool usable = false;
+    double t0 = 0.0;
+    double t1 = 1.0;
+};
+
+NmeaTimeAxis nmea_time_axis(const NmeaEpoch* epochs, int count)
+{
+    NmeaTimeAxis axis;
+    if (count <= 0)
+        return axis;
+    axis.t0 = epochs[0].received_tick / 1000.0;
+    axis.t1 = epochs[count - 1].received_tick / 1000.0;
+    if (axis.t1 <= axis.t0)
+        axis.t1 = axis.t0 + 1.0;
+    axis.usable = true;
+    return axis;
+}
+
+// Pixel x for every epoch on a shared time axis (clamped into the plot).
+void nmea_compute_x_pixels(const NmeaEpoch* epochs, int count, int* xs, const RECT& plot,
+                           const NmeaTimeAxis& axis)
+{
+    if (count <= 0)
+        return;
+    const double span = axis.t1 - axis.t0;
+    const int width = plot.right - plot.left;
+    for (int i = 0; i < count; ++i)
+    {
+        const double fraction = (epochs[i].received_tick / 1000.0 - axis.t0) / span;
+        const int x = plot.left + static_cast<int>(std::lround(fraction * width));
+        xs[i] = std::clamp(x, static_cast<int>(plot.left), static_cast<int>(plot.right));
+    }
+}
+
+// Polyline through the valid samples; gaps break the line.
+void nmea_draw_value_trace(HDC dc, const RECT& plot, const int* xs, const double* values,
+                           const char* valid, int count, double low, double high,
+                           COLORREF color)
+{
+    if (count <= 0 || high <= low)
+        return;
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    const HGDIOBJ old_pen = SelectObject(dc, pen);
+    std::vector<POINT> run;
+    run.reserve(256);
+    for (int i = 0; i < count; ++i)
+    {
+        if (!valid[i])
+        {
+            if (run.size() > 1)
+                Polyline(dc, run.data(), static_cast<int>(run.size()));
+            run.clear();
+            continue;
+        }
+        POINT point{xs[i], plot.bottom - static_cast<int>(std::lround(
+            (values[i] - low) / (high - low) *
+            static_cast<double>(plot.bottom - plot.top)))};
+        run.push_back(point);
+    }
+    if (run.size() > 1)
+        Polyline(dc, run.data(), static_cast<int>(run.size()));
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+void nmea_draw_text(HDC dc, int x, int y, const wchar_t* text, COLORREF color, HFONT font)
+{
+    const HGDIOBJ old_font = SelectObject(dc, font != nullptr ? font : g_font_chart);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    TextOutW(dc, x, y, text, static_cast<int>(std::wcslen(text)));
+    SelectObject(dc, old_font);
+}
+
+void nmea_draw_text_right(HDC dc, const RECT& band, const wchar_t* text,
+                          COLORREF color, HFONT font)
+{
+    const HGDIOBJ old_font = SelectObject(dc, font != nullptr ? font : g_font_chart);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, const_cast<RECT*>(&band),
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old_font);
+}
+
+// Color chip plus label; advances the legend cursor in x.
+void nmea_draw_legend_entry(HDC dc, int& x, int y, const wchar_t* text, COLORREF color)
+{
+    const HBRUSH brush = CreateSolidBrush(color);
+    RECT chip{x, y + DP(2), x + DP(10), y + DP(12)};
+    FillRect(dc, &chip, brush);
+    DeleteObject(brush);
+    const HGDIOBJ old_font = SelectObject(dc, g_font_chart);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kColorChartText);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, text, static_cast<int>(std::wcslen(text)), &extent);
+    TextOutW(dc, x + DP(14), y, text, static_cast<int>(std::wcslen(text)));
+    SelectObject(dc, old_font);
+    x += DP(14) + extent.cx + DP(18);
+}
+
+// Index of the newest epoch that carries satellite samples, or -1.
+int nmea_latest_sky_epoch(const NmeaEpoch* epochs, int count)
+{
+    for (int i = count - 1; i >= 0; --i)
+    {
+        if (epochs[i].satellite_count > 0)
+            return i;
+    }
+    return -1;
+}
+
+// Blends a chart color toward the background (factor 0 = full color).
+COLORREF nmea_fade_color(COLORREF color, double factor)
+{
+    if (factor <= 0.0)
+        return color;
+    if (factor >= 1.0)
+        return kColorChartBackground;
+    auto channel = [factor](int value, int target)
+    {
+        const int mixed = static_cast<int>(value * (1.0 - factor) + target * factor);
+        return std::clamp(mixed, 0, 255);
+    };
+    return RGB(channel(GetRValue(color), GetRValue(kColorChartBackground)),
+               channel(GetGValue(color), GetGValue(kColorChartBackground)),
+               channel(GetBValue(color), GetBValue(kColorChartBackground)));
+}
+
+const COLORREF kNmeaLegendColors[7] = {
+    kNmeaColorGp, kNmeaColorGl, kNmeaColorGa, kNmeaColorGb,
+    kNmeaColorGi, kNmeaColorGq, kNmeaColorGn
+};
+const wchar_t* const kNmeaLegendNames[7] = {
+    L"GPS", L"GLONASS", L"Galileo", L"BeiDou", L"IRNSS", L"QZSS", L"Combined"
+};
+
+// Constellation legend for the satellites of one epoch; returns the x cursor.
+int nmea_draw_constellation_legend(HDC dc, int x, int y, const NmeaEpoch& epoch)
+{
+    bool seen[7] = {};
+    const int sat_count = static_cast<int>(epoch.satellite_count);
+    for (int s = 0; s < sat_count; ++s)
+    {
+        const int slot = nmea_talker_legend_slot(epoch.satellites[s].talker);
+        if (slot >= 0)
+            seen[slot] = true;
+    }
+    for (int slot = 0; slot < 7; ++slot)
+    {
+        if (seen[slot])
+            nmea_draw_legend_entry(dc, x, y, kNmeaLegendNames[slot], kNmeaLegendColors[slot]);
+    }
+    return x;
+}
+
+
+// ---------------------------------------------------------------------------
+// Chart 1: polar skyplot (azimuth vs elevation).
+// ---------------------------------------------------------------------------
+void draw_nmea_skyplot(HDC dc, const RECT& area)
+{
+    nmea_plot_background(dc, area);
+    const int count = static_cast<int>(g_nmea_epoch_scratch.size());
+    const NmeaEpoch* epochs = g_nmea_epoch_scratch.data();
+    const int latest = nmea_latest_sky_epoch(epochs, count);
+    nmea_draw_text(dc, area.left + DP(10), area.top + DP(8),
+                   L"Polar skyplot - north up, 90 deg elevation at the centre",
+                   kColorChartTitle, g_font_bold);
+    if (latest < 0)
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for GSV satellite data...", kColorChartText, g_font_chart);
+        return;
+    }
+    const NmeaEpoch& epoch = epochs[latest];
+    const int sat_count = static_cast<int>(epoch.satellite_count);
+    int used_total = 0;
+    for (int s = 0; s < sat_count; ++s)
+    {
+        if (epoch.satellites[s].used_in_fix)
+            ++used_total;
+    }
+    wchar_t summary[96] = {};
+    std::swprintf(summary, 96, L"%d tracked  |  %d used in fix",
+                  sat_count, used_total);
+    RECT summary_band{area.right - DP(320), area.top + DP(6),
+                      area.right - DP(10), area.top + DP(24)};
+    nmea_draw_text_right(dc, summary_band, summary, kColorChartText, g_font_chart);
+
+    const int top = area.top + DP(32);
+    const int bottom = area.bottom - DP(40);
+    const int side = std::min(static_cast<int>(area.right - area.left - DP(60)),
+                              bottom - top);
+    const int radius = std::max(DP(40), side / 2);
+    const int cx = area.left + (area.right - area.left) / 2;
+    const int cy = top + (bottom - top) / 2;
+
+    // Rings at 0, 30 and 60 degrees elevation plus 30-degree spokes.
+    HPEN grid_pen = CreatePen(PS_SOLID, 1, kColorGrid);
+    const HGDIOBJ old_pen = SelectObject(dc, grid_pen);
+    const HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    for (int ring = 0; ring <= 2; ++ring)
+    {
+        const int r = radius - ring * (radius / 3);
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+    }
+    for (int spoke = 0; spoke < 12; ++spoke)
+    {
+        const double angle = spoke * 30.0 * kNmeaPi / 180.0;
+        MoveToEx(dc, cx, cy, nullptr);
+        LineTo(dc, cx + static_cast<int>(std::lround(std::sin(angle) * radius)),
+               cy - static_cast<int>(std::lround(std::cos(angle) * radius)));
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(grid_pen);
+
+    static const wchar_t* const directions[4] = { L"N", L"E", L"S", L"W" };
+    for (int d = 0; d < 4; ++d)
+    {
+        const double angle = d * 90.0 * kNmeaPi / 180.0;
+        const int lx = cx + static_cast<int>(std::lround(std::sin(angle) * (radius + DP(16))));
+        const int ly = cy - static_cast<int>(std::lround(std::cos(angle) * (radius + DP(16))));
+        RECT box{lx - DP(14), ly - DP(10), lx + DP(14), ly + DP(10)};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kColorChartTitle);
+        DrawTextW(dc, directions[d], -1, &box,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    for (int ring = 1; ring <= 2; ++ring)
+    {
+        const double r = radius * (1.0 - static_cast<double>(ring) / 3.0);
+        const double angle = 45.0 * kNmeaPi / 180.0;
+        const int lx = cx + static_cast<int>(std::lround(std::sin(angle) * r));
+        const int ly = cy - static_cast<int>(std::lround(std::cos(angle) * r));
+        wchar_t label[8] = {};
+        std::swprintf(label, 8, L"%d", ring * 30);
+        RECT box{lx + DP(2), ly - DP(16), lx + DP(32), ly - DP(2)};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kColorChartText);
+        DrawTextW(dc, label, -1, &box, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // Fading historical trails: up to 24 satellite-bearing epochs.
+    int trail[24];
+    int trail_count = 0;
+    for (int i = latest; i >= 0 && trail_count < 24; --i)
+    {
+        if (epochs[i].satellite_count > 0)
+            trail[trail_count++] = i;
+    }
+    for (int t = trail_count - 1; t >= 1; --t)
+    {
+        // trail[0] is the newest satellite-bearing epoch, so t is the age in
+        // epochs: newer trails stay bright, older ones fade toward the
+        // background.
+        const int age = t;
+        const double fade = static_cast<double>(age) / 24.0;
+        const NmeaEpoch& trail_epoch = epochs[trail[t]];
+        const int trail_sats = static_cast<int>(trail_epoch.satellite_count);
+        for (int s = 0; s < trail_sats; ++s)
+        {
+            const NmeaSatelliteSample& sat = trail_epoch.satellites[s];
+            if (sat.azimuth_deg < 0.0f || sat.elevation_deg < 0.0f)
+                continue;
+            const double elevation = std::min(90.0, static_cast<double>(sat.elevation_deg));
+            const double azimuth = std::fmod(static_cast<double>(sat.azimuth_deg), 360.0);
+            const double r = radius * (90.0 - elevation) / 90.0;
+            const int x = cx + static_cast<int>(std::lround(
+                std::sin(azimuth * kNmeaPi / 180.0) * r));
+            const int y = cy - static_cast<int>(std::lround(
+                std::cos(azimuth * kNmeaPi / 180.0) * r));
+            const HBRUSH brush = CreateSolidBrush(
+                nmea_fade_color(nmea_talker_color(sat.talker), fade));
+            RECT dot{x - 1, y - 1, x + 2, y + 2};
+            FillRect(dc, &dot, brush);
+            DeleteObject(brush);
+        }
+    }
+
+    // Current sky: solid + PRN label when used in the fix, hollow otherwise.
+    for (int s = 0; s < sat_count; ++s)
+    {
+        const NmeaSatelliteSample& sat = epoch.satellites[s];
+        if (sat.azimuth_deg < 0.0f || sat.elevation_deg < -1.0f)
+            continue;
+        const double elevation =
+            std::max(0.0, std::min(90.0, static_cast<double>(sat.elevation_deg)));
+        const double azimuth = std::fmod(static_cast<double>(sat.azimuth_deg), 360.0);
+        const double r = radius * (90.0 - elevation) / 90.0;
+        const int x = cx + static_cast<int>(std::lround(
+            std::sin(azimuth * kNmeaPi / 180.0) * r));
+        const int y = cy - static_cast<int>(std::lround(
+            std::cos(azimuth * kNmeaPi / 180.0) * r));
+        const COLORREF color = nmea_talker_color(sat.talker);
+        if (sat.used_in_fix)
+        {
+            const HBRUSH brush = CreateSolidBrush(color);
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(16, 16, 16));
+            const HGDIOBJ saved_pen = SelectObject(dc, pen);
+            const HGDIOBJ saved_brush = SelectObject(dc, brush);
+            Ellipse(dc, x - DP(5), y - DP(5), x + DP(5), y + DP(5));
+            SelectObject(dc, saved_brush);
+            SelectObject(dc, saved_pen);
+            DeleteObject(brush);
+            DeleteObject(pen);
+            wchar_t prn[8] = {};
+            std::swprintf(prn, 8, L"%u", sat.prn);
+            nmea_draw_text(dc, x + DP(7), y - DP(8), prn, color, g_font_chart);
+        }
+        else
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, color);
+            const HGDIOBJ saved_pen = SelectObject(dc, pen);
+            const HGDIOBJ saved_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, x - DP(4), y - DP(4), x + DP(4), y + DP(4));
+            SelectObject(dc, saved_brush);
+            SelectObject(dc, saved_pen);
+            DeleteObject(pen);
+        }
+    }
+
+    int legend_x = nmea_draw_constellation_legend(
+        dc, area.left + DP(10), area.bottom - DP(26), epoch);
+    nmea_draw_text(dc, legend_x + DP(6), area.bottom - DP(26),
+                   L"filled = used in fix (GSA)   hollow = tracked only (GSV)",
+                   kColorChartText, g_font_chart);
+}
+
+// ---------------------------------------------------------------------------
+// Chart 2: C/N0 vs elevation scatter of the current sky.
+// ---------------------------------------------------------------------------
+void draw_nmea_cn0_plot(HDC dc, const RECT& area)
+{
+    nmea_plot_background(dc, area);
+    const int count = static_cast<int>(g_nmea_epoch_scratch.size());
+    const NmeaEpoch* epochs = g_nmea_epoch_scratch.data();
+    const int latest = nmea_latest_sky_epoch(epochs, count);
+    nmea_draw_text(dc, area.left + DP(10), area.top + DP(8),
+                   L"C/N0 vs elevation - multipath and obstruction profile",
+                   kColorChartTitle, g_font_bold);
+    if (latest < 0)
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for GSV satellite data...", kColorChartText, g_font_chart);
+        return;
+    }
+    const NmeaEpoch& epoch = epochs[latest];
+    const int sat_count = static_cast<int>(epoch.satellite_count);
+    const RECT plot{area.left + DP(56), area.top + DP(36),
+                    area.right - DP(16), area.bottom - DP(64)};
+    double max_snr = 0.0;
+    bool any_snr = false;
+    for (int s = 0; s < sat_count; ++s)
+    {
+        if (epoch.satellites[s].snr_dbhz >= 0.0f)
+        {
+            max_snr = std::max(max_snr, static_cast<double>(epoch.satellites[s].snr_dbhz));
+            any_snr = true;
+        }
+    }
+    double low = 0.0, high = 0.0, step = 0.0;
+    const int ticks = nmea_nice_range(0.0, any_snr ? max_snr + 3.0 : 50.0, 5,
+                                      low, high, step);
+    nmea_plot_frame(dc, plot);
+    nmea_draw_y_grid(dc, plot, low, high, step, ticks);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kColorChartText);
+    for (int elev = 0; elev <= 90; elev += 15)
+    {
+        const int x = plot.left + static_cast<int>(std::lround(
+            static_cast<double>(elev) / 90.0 *
+            static_cast<double>(plot.right - plot.left)));
+        if (elev > 0 && elev < 90)
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, kColorGrid);
+            const HGDIOBJ saved_pen = SelectObject(dc, pen);
+            MoveToEx(dc, x, plot.top, nullptr);
+            LineTo(dc, x, plot.bottom);
+            SelectObject(dc, saved_pen);
+            DeleteObject(pen);
+        }
+        wchar_t label[8] = {};
+        std::swprintf(label, 8, L"%d", elev);
+        RECT box{x - DP(16), plot.bottom + DP(3), x + DP(16), plot.bottom + DP(18)};
+        DrawTextW(dc, label, -1, &box, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    RECT x_title{plot.left, plot.bottom + DP(20), plot.right, plot.bottom + DP(36)};
+    DrawTextW(dc, L"elevation (deg)", -1, &x_title,
+              DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    for (int s = 0; s < sat_count; ++s)
+    {
+        const NmeaSatelliteSample& sat = epoch.satellites[s];
+        if (sat.snr_dbhz < 0.0f || sat.elevation_deg < 0.0f)
+            continue;
+        const double elevation =
+            std::max(0.0, std::min(90.0, static_cast<double>(sat.elevation_deg)));
+        const double snr = std::max(low, static_cast<double>(sat.snr_dbhz));
+        const int x = plot.left + static_cast<int>(std::lround(
+            elevation / 90.0 * static_cast<double>(plot.right - plot.left)));
+        const int y = plot.bottom - static_cast<int>(std::lround(
+            (snr - low) / (high - low) *
+            static_cast<double>(plot.bottom - plot.top)));
+        const COLORREF color = nmea_talker_color(sat.talker);
+        if (sat.used_in_fix)
+        {
+            const HBRUSH brush = CreateSolidBrush(color);
+            const HGDIOBJ saved_brush = SelectObject(dc, brush);
+            Ellipse(dc, x - DP(4), y - DP(4), x + DP(4), y + DP(4));
+            SelectObject(dc, saved_brush);
+            DeleteObject(brush);
+        }
+        else
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, color);
+            const HGDIOBJ saved_pen = SelectObject(dc, pen);
+            const HGDIOBJ saved_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, x - DP(3), y - DP(3), x + DP(3), y + DP(3));
+            SelectObject(dc, saved_brush);
+            SelectObject(dc, saved_pen);
+            DeleteObject(pen);
+        }
+    }
+
+    int legend_x = nmea_draw_constellation_legend(
+        dc, area.left + DP(10), area.bottom - DP(24), epoch);
+    nmea_draw_text(dc, legend_x + DP(6), area.bottom - DP(24),
+                   L"filled = used in fix   dB-Hz carrier-to-noise density",
+                   kColorChartText, g_font_chart);
+}
+
+// ---------------------------------------------------------------------------
+// Chart 3: DOP plus satellites in view / used in fix over time.
+// ---------------------------------------------------------------------------
+void draw_nmea_dop_plot(HDC dc, const RECT& area)
+{
+    nmea_plot_background(dc, area);
+    const int count = static_cast<int>(g_nmea_epoch_scratch.size());
+    const NmeaEpoch* epochs = g_nmea_epoch_scratch.data();
+    nmea_draw_text(dc, area.left + DP(10), area.top + DP(8),
+                   L"DOP and satellite counts", kColorChartTitle, g_font_bold);
+    if (count <= 0)
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for sealed RMC+GGA epochs...",
+                       kColorChartText, g_font_chart);
+        return;
+    }
+    const NmeaTimeAxis axis = nmea_time_axis(epochs, count);
+    const int left = area.left + DP(56);
+    const int right = area.right - DP(16);
+    const int top = area.top + DP(34);
+    const int bottom = area.bottom - DP(58);
+    const int gap = DP(30);
+    const int panel_height = std::max(DP(60), (bottom - top - gap) / 2);
+    RECT dop_plot{left, top, right, top + panel_height};
+    RECT sats_plot{left, top + panel_height + gap,
+                   right, top + 2 * panel_height + gap};
+
+    std::vector<int> xs(static_cast<size_t>(count));
+    nmea_compute_x_pixels(epochs, count, xs.data(), dop_plot, axis);
+
+    auto last_valid = [count](const std::vector<char>& valid)
+    {
+        for (int i = count - 1; i >= 0; --i)
+        {
+            if (valid[static_cast<size_t>(i)])
+                return i;
+        }
+        return -1;
+    };
+
+    // --- DOP panel ---------------------------------------------------------
+    std::vector<double> pdop(static_cast<size_t>(count));
+    std::vector<double> hdop(static_cast<size_t>(count));
+    std::vector<double> vdop(static_cast<size_t>(count));
+    std::vector<char> pdop_ok(static_cast<size_t>(count), 0);
+    std::vector<char> hdop_ok(static_cast<size_t>(count), 0);
+    std::vector<char> vdop_ok(static_cast<size_t>(count), 0);
+    double lo = std::numeric_limits<double>::infinity();
+    double hi = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < count; ++i)
+    {
+        pdop_ok[static_cast<size_t>(i)] = epochs[i].has_pdop;
+        hdop_ok[static_cast<size_t>(i)] = epochs[i].has_hdop;
+        vdop_ok[static_cast<size_t>(i)] = epochs[i].has_vdop;
+        pdop[static_cast<size_t>(i)] = epochs[i].has_pdop ? epochs[i].pdop : 0.0;
+        hdop[static_cast<size_t>(i)] = epochs[i].has_hdop ? epochs[i].hdop : 0.0;
+        vdop[static_cast<size_t>(i)] = epochs[i].has_vdop ? epochs[i].vdop : 0.0;
+        if (pdop_ok[static_cast<size_t>(i)])
+        {
+            lo = std::min(lo, pdop[static_cast<size_t>(i)]);
+            hi = std::max(hi, pdop[static_cast<size_t>(i)]);
+        }
+        if (hdop_ok[static_cast<size_t>(i)])
+        {
+            lo = std::min(lo, hdop[static_cast<size_t>(i)]);
+            hi = std::max(hi, hdop[static_cast<size_t>(i)]);
+        }
+        if (vdop_ok[static_cast<size_t>(i)])
+        {
+            lo = std::min(lo, vdop[static_cast<size_t>(i)]);
+            hi = std::max(hi, vdop[static_cast<size_t>(i)]);
+        }
+    }
+    nmea_plot_frame(dc, dop_plot);
+    if (lo > hi)
+    {
+        nmea_draw_text(dc, dop_plot.left + DP(10), dop_plot.top + DP(8),
+                       L"No GSA PDOP/VDOP or GGA HDOP data yet",
+                       kColorChartText, g_font_chart);
+    }
+    else
+    {
+        double low = 0.0, high = 0.0, step = 0.0;
+        const int ticks = nmea_nice_range(lo, hi, 4, low, high, step);
+        nmea_draw_y_grid(dc, dop_plot, low, high, step, ticks);
+        nmea_draw_value_trace(dc, dop_plot, xs.data(), pdop.data(),
+                              pdop_ok.data(), count, low, high, RGB(255, 82, 82));
+        nmea_draw_value_trace(dc, dop_plot, xs.data(), hdop.data(),
+                              hdop_ok.data(), count, low, high, kColorAverage);
+        nmea_draw_value_trace(dc, dop_plot, xs.data(), vdop.data(),
+                              vdop_ok.data(), count, low, high, kColorDelta);
+        const int pdop_last = last_valid(pdop_ok);
+        const int hdop_last = last_valid(hdop_ok);
+        const int vdop_last = last_valid(vdop_ok);
+        int lx = dop_plot.left + DP(8);
+        wchar_t entry[64] = {};
+        if (pdop_last >= 0)
+        {
+            std::swprintf(entry, 64, L"PDOP %.2f", pdop[static_cast<size_t>(pdop_last)]);
+            nmea_draw_text(dc, lx, dop_plot.top + DP(5), entry, RGB(255, 82, 82), g_font_chart);
+            lx += DP(92);
+        }
+        if (hdop_last >= 0)
+        {
+            std::swprintf(entry, 64, L"HDOP %.2f", hdop[static_cast<size_t>(hdop_last)]);
+            nmea_draw_text(dc, lx, dop_plot.top + DP(5), entry, kColorAverage, g_font_chart);
+            lx += DP(92);
+        }
+        if (vdop_last >= 0)
+        {
+            std::swprintf(entry, 64, L"VDOP %.2f", vdop[static_cast<size_t>(vdop_last)]);
+            nmea_draw_text(dc, lx, dop_plot.top + DP(5), entry, kColorDelta, g_font_chart);
+        }
+    }
+
+    // --- Satellites panel ---------------------------------------------------
+    std::vector<double> in_view(static_cast<size_t>(count));
+    std::vector<double> used(static_cast<size_t>(count));
+    std::vector<char> in_view_ok(static_cast<size_t>(count), 0);
+    double slo = std::numeric_limits<double>::infinity();
+    double shi = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < count; ++i)
+    {
+        in_view[static_cast<size_t>(i)] = static_cast<double>(epochs[i].sats_in_view);
+        in_view_ok[static_cast<size_t>(i)] = epochs[i].sats_in_view > 0;
+        used[static_cast<size_t>(i)] = static_cast<double>(epochs[i].sats_used);
+        if (epochs[i].sats_in_view > 0)
+        {
+            slo = std::min(slo, in_view[static_cast<size_t>(i)]);
+            shi = std::max(shi, in_view[static_cast<size_t>(i)]);
+        }
+        slo = std::min(slo, used[static_cast<size_t>(i)]);
+        shi = std::max(shi, used[static_cast<size_t>(i)]);
+    }
+    nmea_plot_frame(dc, sats_plot);
+    if (slo > shi)
+    {
+        nmea_draw_text(dc, sats_plot.left + DP(10), sats_plot.top + DP(8),
+                       L"No satellite count data yet", kColorChartText, g_font_chart);
+    }
+    else
+    {
+        double low = 0.0, high = 0.0, step = 0.0;
+        const int ticks = nmea_nice_range(0.0, shi + 1.0, 4, low, high, step);
+        nmea_draw_y_grid(dc, sats_plot, low, high, step, ticks);
+        nmea_draw_value_trace(dc, sats_plot, xs.data(), in_view.data(),
+                              in_view_ok.data(), count, low, high, kNmeaColorGp);
+        std::vector<char> used_ok(static_cast<size_t>(count), 1);
+        nmea_draw_value_trace(dc, sats_plot, xs.data(), used.data(),
+                              used_ok.data(), count, low, high, kColorDelta);
+        const int in_view_last = last_valid(in_view_ok);
+        int lx = sats_plot.left + DP(8);
+        wchar_t entry[64] = {};
+        if (in_view_last >= 0)
+        {
+            std::swprintf(entry, 64, L"In view %.0f", in_view[static_cast<size_t>(in_view_last)]);
+            nmea_draw_text(dc, lx, sats_plot.top + DP(5), entry, kNmeaColorGp, g_font_chart);
+            lx += DP(92);
+        }
+        std::swprintf(entry, 64, L"Used %.0f",
+                      static_cast<double>(epochs[count - 1].sats_used));
+        nmea_draw_text(dc, lx, sats_plot.top + DP(5), entry, kColorDelta, g_font_chart);
+    }
+    nmea_draw_x_time_labels(dc, sats_plot, axis.t0, axis.t1);
+}
+
+
+// ---------------------------------------------------------------------------
+// Chart 4: stationary position scatter (ENU around the rolling median) with
+// CEP50/R95 circles, paired with an altitude drift time series.
+// ---------------------------------------------------------------------------
+void draw_nmea_position_plot(HDC dc, const RECT& area)
+{
+    nmea_plot_background(dc, area);
+    const int count = static_cast<int>(g_nmea_epoch_scratch.size());
+    const NmeaEpoch* epochs = g_nmea_epoch_scratch.data();
+    nmea_draw_text(dc, area.left + DP(10), area.top + DP(8),
+                   L"Stationary position scatter (ENU) and altitude drift",
+                   kColorChartTitle, g_font_bold);
+    if (count <= 0)
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for sealed RMC+GGA epochs...",
+                       kColorChartText, g_font_chart);
+        return;
+    }
+
+    std::vector<double> lats;
+    std::vector<double> lons;
+    lats.reserve(static_cast<size_t>(count));
+    lons.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        if (epochs[i].has_position)
+        {
+            lats.push_back(epochs[i].latitude_deg);
+            lons.push_back(epochs[i].longitude_deg);
+        }
+    }
+    if (lats.empty())
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for position fixes...", kColorChartText, g_font_chart);
+        return;
+    }
+    const double lat0 = nmea_median_of(lats);
+    const double lon0 = nmea_median_of(lons);
+    const double lat_rad = lat0 * kNmeaPi / 180.0;
+    const double meters_per_deg_lat =
+        111132.92 - 559.82 * std::cos(2.0 * lat_rad) + 1.175 * std::cos(4.0 * lat_rad);
+    const double meters_per_deg_lon =
+        111412.84 * std::cos(lat_rad) - 93.5 * std::cos(3.0 * lat_rad) +
+        0.118 * std::cos(5.0 * lat_rad);
+
+    std::vector<double> norths(static_cast<size_t>(count));
+    std::vector<double> easts(static_cast<size_t>(count));
+    std::vector<char> has_pos(static_cast<size_t>(count), 0);
+    std::vector<double> radii;
+    radii.reserve(lats.size());
+    for (int i = 0; i < count; ++i)
+    {
+        has_pos[static_cast<size_t>(i)] = epochs[i].has_position;
+        if (!epochs[i].has_position)
+            continue;
+        norths[static_cast<size_t>(i)] =
+            (epochs[i].latitude_deg - lat0) * meters_per_deg_lat;
+        easts[static_cast<size_t>(i)] =
+            (epochs[i].longitude_deg - lon0) * meters_per_deg_lon;
+        radii.push_back(std::hypot(norths[static_cast<size_t>(i)],
+                                   easts[static_cast<size_t>(i)]));
+    }
+    std::sort(radii.begin(), radii.end());
+    const double cep50 = nmea_percentile(radii, 0.50);
+    const double r95 = nmea_percentile(radii, 0.95);
+
+    // Layout: square ENU scatter on the left, altitude drift on the right.
+    const int top = area.top + DP(34);
+    const int bottom = area.bottom - DP(44);
+    const int left = area.left + DP(56);
+    const int avail_h = bottom - top;
+    const int scatter_w = std::max(DP(120),
+                                   static_cast<int>(area.right - DP(16) - left) * 2 / 5);
+    const int side = std::max(DP(80), std::min(scatter_w, avail_h));
+    RECT scatter{left, top, left + side, top + side};
+    double low = 0.0, high = 1.0, step = 0.0;
+    const int ticks = nmea_nice_range(
+        -std::max(r95 * 1.3, 2.0), std::max(r95 * 1.3, 2.0), 4, low, high, step);
+    nmea_plot_frame(dc, scatter);
+    nmea_draw_y_grid(dc, scatter, low, high, step, ticks);
+
+    const int cx = (scatter.left + scatter.right) / 2;
+    const int cy = (scatter.top + scatter.bottom) / 2;
+    const double half = static_cast<double>(side) / 2.0;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kColorChartText);
+    for (int k = 0; k < ticks; ++k)
+    {
+        const double value = low + step * static_cast<double>(k);
+        const int x = cx + static_cast<int>(std::lround(value / high * half));
+        if (std::fabs(value) > 1e-9)
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, kColorGrid);
+            const HGDIOBJ saved_pen = SelectObject(dc, pen);
+            MoveToEx(dc, x, scatter.top, nullptr);
+            LineTo(dc, x, scatter.bottom);
+            SelectObject(dc, saved_pen);
+            DeleteObject(pen);
+        }
+        wchar_t label[24] = {};
+        std::swprintf(label, 24, L"%d", static_cast<int>(std::lround(value)));
+        RECT box{x - DP(24), scatter.bottom + DP(3), x + DP(24), scatter.bottom + DP(18)};
+        DrawTextW(dc, label, -1, &box, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    RECT n_title{scatter.left - DP(52), scatter.top, scatter.left - DP(4),
+                 scatter.top + DP(16)};
+    DrawTextW(dc, L"N (m)", -1, &n_title, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    RECT e_title{scatter.left, scatter.bottom + DP(20), scatter.right,
+                 scatter.bottom + DP(36)};
+    DrawTextW(dc, L"E (m)", -1, &e_title, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Median crosshair.
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, kColorZeroBaseline);
+        const HGDIOBJ saved_pen = SelectObject(dc, pen);
+        MoveToEx(dc, cx - DP(6), cy, nullptr);
+        LineTo(dc, cx + DP(6), cy);
+        MoveToEx(dc, cx, cy - DP(6), nullptr);
+        LineTo(dc, cx, cy + DP(6));
+        SelectObject(dc, saved_pen);
+        DeleteObject(pen);
+    }
+
+    // CEP50 / R95 circles.
+    auto draw_circle = [&](double meters, COLORREF color, const wchar_t* label)
+    {
+        const int r = static_cast<int>(std::lround(meters / high * half));
+        if (r <= DP(2))
+            return;
+        HPEN pen = CreatePen(PS_DOT, 1, color);
+        const HGDIOBJ saved_pen = SelectObject(dc, pen);
+        const HGDIOBJ saved_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(dc, saved_brush);
+        SelectObject(dc, saved_pen);
+        DeleteObject(pen);
+        wchar_t text[48] = {};
+        std::swprintf(text, 48, L"%s %.1f m", label, meters);
+        nmea_draw_text(dc, cx + DP(4), cy - r - DP(15), text, color, g_font_chart);
+    };
+    draw_circle(cep50, kColorAverage, L"CEP50");
+    draw_circle(r95, RGB(255, 82, 82), L"R95");
+
+    // Fix points, faded by age (oldest first).
+    int pos_count = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        if (has_pos[static_cast<size_t>(i)])
+            ++pos_count;
+    }
+    int pos_seen = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        if (!has_pos[static_cast<size_t>(i)])
+            continue;
+        const double age_fraction = pos_count > 1
+            ? static_cast<double>(pos_count - 1 - pos_seen) /
+                  static_cast<double>(pos_count - 1)
+            : 0.0;
+        const int x = cx + static_cast<int>(std::lround(
+            easts[static_cast<size_t>(i)] / high * half));
+        const int y = cy - static_cast<int>(std::lround(
+            norths[static_cast<size_t>(i)] / high * half));
+        const HBRUSH brush = CreateSolidBrush(
+            nmea_fade_color(kNmeaColorGp, 0.7 * age_fraction));
+        RECT dot{x - 1, y - 1, x + 2, y + 2};
+        FillRect(dc, &dot, brush);
+        DeleteObject(brush);
+        ++pos_seen;
+    }
+
+    // Altitude drift panel.
+    RECT alt{scatter.right + DP(46), top, area.right - DP(16), top + side};
+    if (alt.right - alt.left > DP(80))
+    {
+        nmea_draw_text(dc, alt.left, alt.top - DP(18), L"Altitude drift (m MSL)",
+                       kColorChartTitle, g_font_chart);
+        std::vector<double> altitude(static_cast<size_t>(count));
+        std::vector<char> altitude_ok(static_cast<size_t>(count), 0);
+        double alo = std::numeric_limits<double>::infinity();
+        double ahi = -std::numeric_limits<double>::infinity();
+        for (int i = 0; i < count; ++i)
+        {
+            altitude_ok[static_cast<size_t>(i)] = epochs[i].has_altitude;
+            altitude[static_cast<size_t>(i)] = epochs[i].altitude_msl_m;
+            if (epochs[i].has_altitude)
+            {
+                alo = std::min(alo, altitude[static_cast<size_t>(i)]);
+                ahi = std::max(ahi, altitude[static_cast<size_t>(i)]);
+            }
+        }
+        nmea_plot_frame(dc, alt);
+        if (alo > ahi)
+        {
+            nmea_draw_text(dc, alt.left + DP(10), alt.top + DP(8),
+                           L"No altitude data yet", kColorChartText, g_font_chart);
+        }
+        else
+        {
+            std::vector<int> alt_xs(static_cast<size_t>(count));
+            nmea_compute_x_pixels(epochs, count, alt_xs.data(), alt,
+                                  nmea_time_axis(epochs, count));
+            double a_low = 0.0, a_high = 0.0, a_step = 0.0;
+            const int a_ticks = nmea_nice_range(alo, ahi, 5, a_low, a_high, a_step);
+            nmea_draw_y_grid(dc, alt, a_low, a_high, a_step, a_ticks);
+            nmea_draw_value_trace(dc, alt, alt_xs.data(), altitude.data(),
+                                  altitude_ok.data(), count, a_low, a_high,
+                                  kColorAverage);
+            wchar_t span[96] = {};
+            std::swprintf(span, 96, L"span %.1f m", ahi - alo);
+            RECT band{alt.left, alt.top + DP(4), alt.right - DP(6), alt.top + DP(20)};
+            nmea_draw_text_right(dc, band, span, kColorChartText, g_font_chart);
+        }
+    }
+
+    wchar_t stats[256] = {};
+    std::swprintf(stats, 256,
+                  L"median %.6f, %.6f   |   CEP50 %.1f m   R95 %.1f m   |   %d fixes",
+                  lat0, lon0, cep50, r95, pos_count);
+    RECT stats_band{area.left + DP(10), area.bottom - DP(30),
+                    area.right - DP(10), area.bottom - DP(12)};
+    nmea_draw_text(dc, stats_band.left, stats_band.top, stats, kColorChartText, g_font_chart);
+}
+
+// ---------------------------------------------------------------------------
+// Chart 5: USB serial arrival latency and VTG ground speed over time.
+// ---------------------------------------------------------------------------
+void draw_nmea_latency_plot(HDC dc, const RECT& area)
+{
+    nmea_plot_background(dc, area);
+    const int count = static_cast<int>(g_nmea_epoch_scratch.size());
+    const NmeaEpoch* epochs = g_nmea_epoch_scratch.data();
+    nmea_draw_text(dc, area.left + DP(10), area.top + DP(8),
+                   L"USB serial arrival latency and ground speed",
+                   kColorChartTitle, g_font_bold);
+    if (count <= 0)
+    {
+        nmea_draw_text(dc, area.left + DP(10), area.top + DP(36),
+                       L"Waiting for sealed RMC+GGA epochs...",
+                       kColorChartText, g_font_chart);
+        return;
+    }
+    const NmeaTimeAxis axis = nmea_time_axis(epochs, count);
+    const int left = area.left + DP(56);
+    const int right = area.right - DP(16);
+    const int top = area.top + DP(34);
+    const int bottom = area.bottom - DP(58);
+    const int gap = DP(30);
+    const int panel_height = std::max(DP(60), (bottom - top - gap) / 2);
+    RECT offset_plot{left, top, right, top + panel_height};
+    RECT speed_plot{left, top + panel_height + gap,
+                    right, top + 2 * panel_height + gap};
+
+    std::vector<int> xs(static_cast<size_t>(count));
+    nmea_compute_x_pixels(epochs, count, xs.data(), offset_plot, axis);
+
+    // --- Arrival offset panel ------------------------------------------------
+    std::vector<double> offset(static_cast<size_t>(count));
+    std::vector<char> offset_ok(static_cast<size_t>(count), 0);
+    std::vector<double> offset_values;
+    double lo = std::numeric_limits<double>::infinity();
+    double hi = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < count; ++i)
+    {
+        offset_ok[static_cast<size_t>(i)] = epochs[i].has_offset;
+        offset[static_cast<size_t>(i)] = epochs[i].serial_arrival_offset_ms;
+        if (epochs[i].has_offset)
+        {
+            lo = std::min(lo, offset[static_cast<size_t>(i)]);
+            hi = std::max(hi, offset[static_cast<size_t>(i)]);
+            offset_values.push_back(offset[static_cast<size_t>(i)]);
+        }
+    }
+    nmea_plot_frame(dc, offset_plot);
+    if (lo > hi)
+    {
+        nmea_draw_text(dc, offset_plot.left + DP(10), offset_plot.top + DP(8),
+                       L"No arrival offsets yet", kColorChartText, g_font_chart);
+    }
+    else
+    {
+        double low = 0.0, high = 0.0, step = 0.0;
+        const int ticks = nmea_nice_range(std::min(0.0, lo), std::max(0.0, hi),
+                                          4, low, high, step);
+        nmea_draw_y_grid(dc, offset_plot, low, high, step, ticks);
+        nmea_draw_value_trace(dc, offset_plot, xs.data(), offset.data(),
+                              offset_ok.data(), count, low, high,
+                              RGB(38, 198, 218));
+        double max_abs = 0.0;
+        for (double value : offset_values)
+            max_abs = std::max(max_abs, std::fabs(value));
+        wchar_t entry[160] = {};
+        std::swprintf(entry, 160, L"last %+.1f ms   median %+.1f ms   max |%+.1f| ms",
+                      offset[static_cast<size_t>(count - 1)],
+                      nmea_median_of(offset_values), max_abs);
+        nmea_draw_text(dc, offset_plot.left + DP(8), offset_plot.top + DP(5),
+                       entry, RGB(38, 198, 218), g_font_chart);
+    }
+
+    // --- Ground speed panel ---------------------------------------------------
+    std::vector<double> speed(static_cast<size_t>(count));
+    std::vector<char> speed_ok(static_cast<size_t>(count), 0);
+    double slo = 0.0;
+    bool any_speed = false;
+    for (int i = 0; i < count; ++i)
+    {
+        speed_ok[static_cast<size_t>(i)] = epochs[i].has_speed;
+        speed[static_cast<size_t>(i)] = epochs[i].speed_knots;
+        if (epochs[i].has_speed)
+        {
+            slo = std::max(slo, speed[static_cast<size_t>(i)]);
+            any_speed = true;
+        }
+    }
+    nmea_plot_frame(dc, speed_plot);
+    if (!any_speed)
+    {
+        nmea_draw_text(dc, speed_plot.left + DP(10), speed_plot.top + DP(8),
+                       L"No VTG speed data yet - stationary position walk shows as 0 kn",
+                       kColorChartText, g_font_chart);
+    }
+    else
+    {
+        double low = 0.0, high = 0.0, step = 0.0;
+        const int ticks = nmea_nice_range(0.0, slo + 0.25, 4, low, high, step);
+        nmea_draw_y_grid(dc, speed_plot, low, high, step, ticks);
+        nmea_draw_value_trace(dc, speed_plot, xs.data(), speed.data(),
+                              speed_ok.data(), count, low, high, kColorDelta);
+        wchar_t entry[96] = {};
+        std::swprintf(entry, 96, L"speed %.2f kn", speed[static_cast<size_t>(count - 1)]);
+        nmea_draw_text(dc, speed_plot.left + DP(8), speed_plot.top + DP(5),
+                       entry, kColorDelta, g_font_chart);
+    }
+    nmea_draw_x_time_labels(dc, speed_plot, axis.t0, axis.t1);
+}
+
+
+// ---------------------------------------------------------------------------
+// Stats page (tab 0): sentence-level status text, extended with GSA/VTG/GSV
+// and history depth. Drawn inside the chart area of the NMEA window.
+// ---------------------------------------------------------------------------
+void draw_nmea_stats_page(HDC dc, const RECT& area)
+{
+    RECT client{area.left, area.top, area.right, area.bottom};
     FillRect(dc, &client, g_bg_brush);
     const int margin = DP(14);
     const int gap = DP(8);
-    const int top = DP(12);
-    RECT main_panel{margin, top, width - margin, top + DP(226)};
-    draw_panel(dc, main_panel.left, main_panel.top, main_panel.right - main_panel.left,
-               main_panel.bottom - main_panel.top);
+    const int top = area.top + DP(12);
+    RECT main_panel{area.left + margin, top, area.right - margin,
+                    top + DP(262)};
+    draw_panel(dc, main_panel.left, main_panel.top,
+               main_panel.right - main_panel.left, main_panel.bottom - main_panel.top);
     const int x = main_panel.left + DP(12);
     const int line_width = main_panel.right - main_panel.left - DP(24);
     const int line_height = DP(20);
@@ -4719,17 +6269,17 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
     if (!state.connected)
     {
         draw_nmea_stat_line(dc, x, y0, line_width,
-                            L"NMEA 0183 stats: waiting for the Leo Bodnar Mini virtual COM port",
+                            L"NMEA 0183 stats: manual COM port monitoring",
                             g_font_bold, kColorWait);
         draw_nmea_stat_line(dc, x, y0 + line_height, line_width,
                             state.message[0] != L'\0' ? state.message
-                            : L"Searching for a Leo Bodnar Mini USB CDC serial interface...",
+                            : L"Choose a COM port above and click Connect to start reading NMEA sentences.",
                             g_font_ui, kColorMuted);
         draw_nmea_stat_line(dc, x, y0 + 2 * line_height, line_width,
-                            L"Mini firmware v1.20 and newer expose a USB serial device (usbser.sys) alongside the existing HID interface.",
+                            L"The Leo Bodnar Mini (firmware v1.20+) exposes a USB CDC serial port (usbser.sys) next to its HID interface; Refresh lists every present COM port.",
                             g_font_ui, kColorText);
         draw_nmea_stat_line(dc, x, y0 + 3 * line_height, line_width,
-                            L"The UBX GPSDO reader is independent; NMEA monitoring starts automatically when the port appears.",
+                            L"Monitoring is strictly read-only: the UBX HID / TIM-TP clock path is never touched, and unplugging the device simply returns to this state.",
                             g_font_ui, kColorText);
     }
     else if (!state.streaming)
@@ -4752,7 +6302,7 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
                             L"The port is open, but no complete NMEA sentence is currently arriving.",
                             g_font_ui, kColorMuted);
         draw_nmea_stat_line(dc, x, y0 + 4 * line_height, line_width,
-                            L"Check that the Mini is outputting NMEA on its virtual serial port and that no other program owns the COM port.",
+                            L"Check that the receiver is outputting NMEA on this serial port and that no other program owns the COM port.",
                             g_font_ui, kColorMuted);
     }
     else
@@ -4765,7 +6315,7 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
                           nmea_talker_name(state.talker));
         wchar_t age[40] = {};
         format_nmea_age(state.last_sentence_tick, now_tick, age, 40);
-        std::swprintf(line, 640, L"NMEA 0183 via %ls  |  %ls  |  Leo Bodnar Mini USB CDC  |  last sentence %ls",
+        std::swprintf(line, 640, L"NMEA 0183 via %ls  |  %ls  |  last sentence %ls",
                       state.port_name, talker_label, age);
         draw_nmea_stat_line(dc, x, y0, line_width, line, g_font_bold, kColorOk);
 
@@ -4869,6 +6419,48 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
         draw_nmea_stat_line(dc, x, y0 + 6 * line_height, line_width, line, g_font_ui,
                             state.rmc_valid ? kColorText : kColorMuted);
 
+        if (state.has_gsa)
+        {
+            wchar_t pdop_text[32] = L"n/a";
+            wchar_t vdop_text[32] = L"n/a";
+            if (state.has_gsa_pdop)
+                std::swprintf(pdop_text, 32, L"%.2f", state.gsa_pdop);
+            if (state.has_gsa_vdop)
+                std::swprintf(vdop_text, 32, L"%.2f", state.gsa_vdop);
+            const wchar_t* fix_text = state.gsa_fix_mode == 3 ? L"3D fix"
+                : state.gsa_fix_mode == 2 ? L"2D fix"
+                : state.gsa_fix_mode == 1 ? L"no fix" : L"fix mode n/a";
+            std::swprintf(line, 640, L"GSA %ls - PDOP %ls - VDOP %ls",
+                          fix_text, pdop_text, vdop_text);
+            draw_nmea_stat_line(dc, x, y0 + 7 * line_height, line_width, line, g_font_ui, kColorText);
+        }
+        else
+        {
+            draw_nmea_stat_line(dc, x, y0 + 7 * line_height, line_width,
+                                L"GSA not received - DOP unavailable", g_font_ui, kColorMuted);
+        }
+
+        if (state.has_vtg && state.has_speed_knots)
+        {
+            if (state.has_course_true)
+                std::swprintf(line, 640, L"VTG ground speed %.2f kn - course %.1f deg true",
+                              state.speed_knots, state.course_true_deg);
+            else
+                std::swprintf(line, 640, L"VTG ground speed %.2f kn", state.speed_knots);
+            draw_nmea_stat_line(dc, x, y0 + 8 * line_height, line_width, line, g_font_ui, kColorText);
+        }
+        else
+        {
+            draw_nmea_stat_line(dc, x, y0 + 8 * line_height, line_width,
+                                L"VTG not received - ground speed unavailable",
+                                g_font_ui, kColorMuted);
+        }
+
+        std::swprintf(line, 640,
+                      L"Satellites in view (GSV): %u   |   sealed epochs: %d of %d history slots",
+                      state.sats_in_view, g_nmea_history.size(), NMEA_HISTORY_CAPACITY);
+        draw_nmea_stat_line(dc, x, y0 + 9 * line_height, line_width, line, g_font_ui, kColorText);
+
         std::swprintf(line, 640,
                       L"Accepted %llu  |  checksum errors %llu  |  malformed %llu  |  ignored talkers %llu  |  invalid data %llu",
                       static_cast<unsigned long long>(state.accepted_sentences),
@@ -4876,7 +6468,7 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
                       static_cast<unsigned long long>(state.malformed),
                       static_cast<unsigned long long>(state.ignored_talkers),
                       static_cast<unsigned long long>(state.invalid_data));
-        draw_nmea_stat_line(dc, x, y0 + 7 * line_height, line_width, line, g_font_ui, kColorText);
+        draw_nmea_stat_line(dc, x, y0 + 10 * line_height, line_width, line, g_font_ui, kColorText);
 
         wchar_t counts[640] = L"Sentence types:";
         static const NmeaKind order[] = {NmeaKind::RMC, NmeaKind::GGA, NmeaKind::ZDA,
@@ -4888,13 +6480,15 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
                           static_cast<unsigned long long>(state.kind_counts[static_cast<unsigned>(kind)]));
             append_text(counts, 640, part);
         }
-        draw_nmea_stat_line(dc, x, y0 + 8 * line_height, line_width, counts, g_font_ui, kColorText);
+        draw_nmea_stat_line(dc, x, y0 + 11 * line_height, line_width, counts, g_font_ui, kColorText);
     }
 
-    RECT footer{margin, main_panel.bottom + gap, width - margin, height - margin};
+    RECT footer{area.left + margin, main_panel.bottom + gap,
+                area.right - margin, area.bottom - margin};
     if (footer.bottom > footer.top + DP(20))
     {
-        draw_panel(dc, footer.left, footer.top, footer.right - footer.left, footer.bottom - footer.top);
+        draw_panel(dc, footer.left, footer.top, footer.right - footer.left,
+                   footer.bottom - footer.top);
         draw_nmea_stat_line(dc, footer.left + DP(12), footer.top + DP(7),
                             footer.right - footer.left - DP(24),
                             L"Monitor only - this NMEA path never sets the clock. UBX HID / TIM-TP remains the Mini's GPS timing source.",
@@ -4914,6 +6508,187 @@ void draw_nmea_stats_page(HDC dc, int width, int height)
     }
 }
 
+// Dispatches one paint of the NMEA window client area according to the tab.
+void draw_nmea_window_page(HDC dc, int width, int height)
+{
+    RECT client{0, 0, width, height};
+    FillRect(dc, &client, g_bg_brush);
+    RECT chart = g_nmea_chart_rect;
+    if (chart.right - chart.left < DP(160) || chart.bottom - chart.top < DP(160))
+        chart = RECT{DP(12), DP(52), width - DP(12), height - DP(12)};
+    switch (g_nmea_tab)
+    {
+    case NMEA_TAB_SKYPLOT:
+        nmea_refresh_epoch_snapshot();
+        draw_nmea_skyplot(dc, chart);
+        break;
+    case NMEA_TAB_CN0:
+        nmea_refresh_epoch_snapshot();
+        draw_nmea_cn0_plot(dc, chart);
+        break;
+    case NMEA_TAB_DOP:
+        nmea_refresh_epoch_snapshot();
+        draw_nmea_dop_plot(dc, chart);
+        break;
+    case NMEA_TAB_POSITION:
+        nmea_refresh_epoch_snapshot();
+        draw_nmea_position_plot(dc, chart);
+        break;
+    case NMEA_TAB_LATENCY:
+        nmea_refresh_epoch_snapshot();
+        draw_nmea_latency_plot(dc, chart);
+        break;
+    case NMEA_TAB_STATS:
+    default:
+        g_nmea_epoch_scratch.clear();
+        draw_nmea_stats_page(dc, chart);
+        break;
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Window management: controls, layout, commands, painting and lifecycle.
+// ---------------------------------------------------------------------------
+void layout_nmea_window(HWND hwnd)
+{
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    const int margin = DP(10);
+    const int row_top = margin;
+    const int row_height = DP(26);
+    const int gap = DP(8);
+    int x = margin;
+    const int label_width = DP(64);
+    if (g_nmea_port_label != nullptr)
+        MoveWindow(g_nmea_port_label, x, row_top, label_width, row_height, TRUE);
+    x += label_width + DP(4);
+    const int combo_width = DP(240);
+    if (g_nmea_port_combo != nullptr)
+        MoveWindow(g_nmea_port_combo, x, row_top, combo_width, DP(320), TRUE);
+    x += combo_width + gap;
+    const int refresh_width = DP(84);
+    if (g_nmea_refresh_button != nullptr)
+        MoveWindow(g_nmea_refresh_button, x, row_top, refresh_width, row_height, TRUE);
+    x += refresh_width + gap;
+    const int connect_width = DP(110);
+    if (g_nmea_connect_button != nullptr)
+        MoveWindow(g_nmea_connect_button, x, row_top, connect_width, row_height, TRUE);
+    x += connect_width + gap * 2;
+    const int clear_width = DP(120);
+    if (g_nmea_clear_button != nullptr)
+        MoveWindow(g_nmea_clear_button, width - margin - clear_width,
+                   row_top, clear_width, row_height, TRUE);
+    const int status_width = (width - margin - clear_width - gap) - x;
+    if (g_nmea_status_label != nullptr && status_width > DP(80))
+        MoveWindow(g_nmea_status_label, x, row_top, status_width, row_height, TRUE);
+    const int tab_top = row_top + row_height + gap;
+    const int tab_height = DP(26);
+    if (g_nmea_tab_control != nullptr)
+        MoveWindow(g_nmea_tab_control, margin, tab_top,
+                   width - 2 * margin, tab_height, TRUE);
+    g_nmea_chart_rect.left = margin;
+    g_nmea_chart_rect.top = tab_top + tab_height + DP(2);
+    g_nmea_chart_rect.right = width - margin;
+    g_nmea_chart_rect.bottom = height - margin;
+}
+
+void nmea_create_window_controls(HWND hwnd)
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    g_nmea_port_label = CreateWindowExW(0, L"STATIC", L"COM port:",
+                                        WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_CENTERIMAGE,
+                                        0, 0, 10, 10, hwnd,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_PORT_LABEL)),
+                                        instance, nullptr);
+    g_nmea_port_combo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                            WS_VSCROLL | CBS_DROPDOWNLIST,
+                                        0, 0, 10, 10, hwnd,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_PORT_COMBO)),
+                                        instance, nullptr);
+    g_nmea_refresh_button = CreateWindowExW(0, L"BUTTON", L"Refresh",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            0, 0, 10, 10, hwnd,
+                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_REFRESH_BUTTON)),
+                                            instance, nullptr);
+    g_nmea_connect_button = CreateWindowExW(0, L"BUTTON", L"Connect",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            0, 0, 10, 10, hwnd,
+                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_CONNECT_BUTTON)),
+                                            instance, nullptr);
+    g_nmea_status_label = CreateWindowExW(0, L"STATIC", L"",
+                                          WS_CHILD | WS_VISIBLE | SS_NOPREFIX |
+                                              SS_CENTERIMAGE | SS_ENDELLIPSIS,
+                                          0, 0, 10, 10, hwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_STATUS_LABEL)),
+                                          instance, nullptr);
+    g_nmea_clear_button = CreateWindowExW(0, L"BUTTON", L"Clear history",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          0, 0, 10, 10, hwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_CLEAR_BUTTON)),
+                                          instance, nullptr);
+    g_nmea_tab_control = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                         0, 0, 10, 10, hwnd,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NMEA_TAB_CONTROL)),
+                                         instance, nullptr);
+    const HWND controls[] = { g_nmea_port_label, g_nmea_port_combo,
+                              g_nmea_refresh_button, g_nmea_connect_button,
+                              g_nmea_status_label, g_nmea_clear_button,
+                              g_nmea_tab_control };
+    for (HWND control : controls)
+    {
+        if (control != nullptr)
+            SendMessageW(control, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+    }
+    static const wchar_t* const tab_names[NMEA_TAB_COUNT] = {
+        L"Stats", L"Skyplot", L"C/N0", L"DOP & sats", L"Position & CEP",
+        L"Latency & speed"
+    };
+    TCITEMW item{};
+    item.mask = TCIF_TEXT;
+    for (int i = 0; i < NMEA_TAB_COUNT; ++i)
+    {
+        item.pszText = const_cast<wchar_t*>(tab_names[i]);
+        TabCtrl_InsertItem(g_nmea_tab_control, i, &item);
+    }
+    TabCtrl_SetCurSel(g_nmea_tab_control, g_nmea_tab);
+    nmea_populate_port_combo(g_nmea_saved_port);
+    nmea_set_connection_ui(false,
+        L"Choose a COM port and click Connect. NMEA monitoring is manual and never touches the clock.");
+}
+
+void nmea_handle_window_command(HWND hwnd, int code, int notify)
+{
+    // Tab changes arrive through WM_NOTIFY (see nmea_stats_window_proc); the
+    // WM_COMMAND path only carries button clicks here.
+    if (notify != BN_CLICKED)
+        return;
+    switch (code)
+    {
+    case IDC_NMEA_REFRESH_BUTTON:
+        nmea_populate_port_combo(nmea_selected_port_name());
+        return;
+    case IDC_NMEA_CONNECT_BUTTON:
+        if (g_nmea_ui_connected)
+            nmea_disconnect_clicked();
+        else
+            nmea_connect_clicked();
+        return;
+    case IDC_NMEA_CLEAR_BUTTON:
+        g_nmea_history.clear();
+        g_nmea_epoch_scratch.clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    default:
+        break;
+    }
+}
+
 void paint_nmea_stats(HWND hwnd)
 {
     PAINTSTRUCT paint{};
@@ -4925,7 +6700,7 @@ void paint_nmea_stats(HWND hwnd)
     HDC memory_dc = CreateCompatibleDC(dc);
     HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
     const HGDIOBJ old_bitmap = SelectObject(memory_dc, bitmap);
-    draw_nmea_stats_page(memory_dc, width, height);
+    draw_nmea_window_page(memory_dc, width, height);
     BitBlt(dc, 0, 0, width, height, memory_dc, 0, 0, SRCCOPY);
     SelectObject(memory_dc, old_bitmap);
     DeleteObject(bitmap);
@@ -4933,21 +6708,61 @@ void paint_nmea_stats(HWND hwnd)
     EndPaint(hwnd, &paint);
 }
 
-LRESULT CALLBACK nmea_stats_window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK nmea_stats_window_proc(HWND hwnd, UINT message,
+                                        WPARAM wParam, LPARAM lParam)
 {
-    (void)wParam;
-    (void)lParam;
     switch (message)
     {
     case WM_CREATE:
+        nmea_create_window_controls(hwnd);
         SetTimer(hwnd, 1, 250, nullptr);
+        layout_nmea_window(hwnd);
         return 0;
     case WM_SIZE:
+        layout_nmea_window(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_TIMER:
+        // The worker can exit on its own (open failure, unplug); mirror that
+        // into the controls even if the disconnect message was lost.
+        if (g_nmea_ui_connected && !g_nmea_monitor.is_active())
+        {
+            const wchar_t* reason = g_nmea_state.message[0] != L'\0'
+                ? g_nmea_state.message
+                : L"The NMEA reader stopped.";
+            nmea_set_connection_ui(false, reason);
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_NOTIFY:
+    {
+        // SysTabControl32 reports tab selection changes through WM_NOTIFY
+        // with an NMHDR block. The TCN_* codes live in the negative
+        // notification space, so they never arrive through WM_COMMAND's
+        // HIWORD(wParam) - handling them there would silently never fire.
+        NMHDR* header = reinterpret_cast<NMHDR*>(lParam);
+        if (header != nullptr &&
+            reinterpret_cast<HWND>(header->hwndFrom) == g_nmea_tab_control &&
+            static_cast<int>(header->code) == static_cast<int>(TCN_SELCHANGE))
+        {
+            const int selection = TabCtrl_GetCurSel(g_nmea_tab_control);
+            g_nmea_tab = selection >= 0 && selection < NMEA_TAB_COUNT
+                ? selection : NMEA_TAB_STATS;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        nmea_handle_window_command(hwnd, static_cast<int>(LOWORD(wParam)),
+                                   static_cast<int>(HIWORD(wParam)));
+        return 0;
+    case WM_CTLCOLORSTATIC:
+    {
+        HDC control_dc = reinterpret_cast<HDC>(wParam);
+        SetBkMode(control_dc, TRANSPARENT);
+        SetTextColor(control_dc, kColorText);
+        return static_cast<LRESULT>(reinterpret_cast<INT_PTR>(g_bg_brush));
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -4959,6 +6774,15 @@ LRESULT CALLBACK nmea_stats_window_proc(HWND hwnd, UINT message, WPARAM wParam, 
     case WM_DESTROY:
         KillTimer(hwnd, 1);
         g_nmea_monitor.stop();
+        g_nmea_ui_connected = false;
+        g_nmea_port_label = nullptr;
+        g_nmea_port_combo = nullptr;
+        g_nmea_refresh_button = nullptr;
+        g_nmea_connect_button = nullptr;
+        g_nmea_status_label = nullptr;
+        g_nmea_clear_button = nullptr;
+        g_nmea_tab_control = nullptr;
+        g_nmea_chart_rect = RECT{};
         if (g_nmea_details_hwnd == hwnd)
             g_nmea_details_hwnd = nullptr;
         g_nmea_state = NmeaState{};
@@ -5000,8 +6824,8 @@ void show_nmea_stats_window(HWND owner)
     if (!RegisterClassExW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return;
 
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, DP(930), DP(430)};
+    const DWORD style = WS_OVERLAPPEDWINDOW;
+    RECT rect{0, 0, DP(1180), DP(800)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     const int window_width = rect.right - rect.left;
     const int window_height = rect.bottom - rect.top;
@@ -5016,17 +6840,13 @@ void show_nmea_stats_window(HWND owner)
     if (x + window_width > work_area.right) x = work_area.right - window_width;
     if (y + window_height > work_area.bottom) y = work_area.bottom - window_height;
 
+    // No monitor is started here any more: the window opens in the manual
+    // "not connected" state and the user picks a COM port and clicks Connect.
     g_nmea_details_hwnd = CreateWindowExW(0, L"NtpClientNmeaStats", L"NMEA 0183 Stats",
                                            style, x, y, window_width, window_height,
                                            owner, nullptr, instance, nullptr);
     if (g_nmea_details_hwnd != nullptr)
     {
-        if (!g_nmea_monitor.is_running())
-        {
-            g_nmea_state = NmeaState{};
-            if (!g_nmea_monitor.start(nmea_monitor_callback, nullptr))
-                std::wcscpy(g_nmea_state.message, L"NMEA stats reader thread could not start.");
-        }
         ShowWindow(g_nmea_details_hwnd, SW_SHOWNORMAL);
         UpdateWindow(g_nmea_details_hwnd);
     }
@@ -5037,6 +6857,22 @@ void handle_nmea_message(HWND, const NmeaUiMessage* message)
     if (message == nullptr)
         return;
     g_nmea_state = message->state;
+    if ((message->events & NMEA_EVENT_CONNECTED) != 0)
+    {
+        wchar_t status[192] = {};
+        std::swprintf(status, 192, L"Connected to %ls - waiting for NMEA sentences...",
+                      g_nmea_state.port_name);
+        nmea_set_connection_ui(true, status);
+        return;
+    }
+    if ((message->events & NMEA_EVENT_DISCONNECTED) != 0 && g_nmea_ui_connected)
+    {
+        const wchar_t* reason = g_nmea_state.message[0] != L'\0'
+            ? g_nmea_state.message
+            : L"The NMEA reader stopped.";
+        nmea_set_connection_ui(false, reason);
+        return;
+    }
     if (g_nmea_details_hwnd != nullptr)
         InvalidateRect(g_nmea_details_hwnd, nullptr, FALSE);
 }
@@ -5049,7 +6885,6 @@ void nmea_monitor_callback(void*, const NmeaState& state, unsigned events)
     if (!PostMessageW(g_hwnd, WM_APP_NMEA, 0, reinterpret_cast<LPARAM>(message)))
         delete message;
 }
-
 #endif
 
 HWND create_settings_control(HWND parent, const wchar_t* cls, const wchar_t* text,
@@ -5602,6 +7437,31 @@ bool read_dialog_double(HWND dlg, int id, double& value)
     return true;
 }
 
+// Reads an edit field that may be left blank: blank means "not set" and still
+// parses as success so the caller can fall back to automatic behaviour. Any
+// non-blank garbage fails, like read_dialog_double.
+bool read_dialog_optional_double(HWND dlg, int id, bool& present, double& value)
+{
+    wchar_t text[64] = {};
+    GetDlgItemTextW(dlg, id, text, 64);
+    const wchar_t* start = text;
+    while (*start == L' ' || *start == L'\t')
+        ++start;
+    if (*start == L'\0')
+    {
+        present = false;
+        return true;
+    }
+    wchar_t* end = nullptr;
+    errno = 0;
+    const double parsed = std::wcstod(start, &end);
+    if (errno != 0 || end == start || *end != L'\0' || !std::isfinite(parsed))
+        return false;
+    present = true;
+    value = parsed;
+    return true;
+}
+
 bool read_dialog_int(HWND dlg, int id, int& value)
 {
     wchar_t text[64] = {};
@@ -5663,6 +7523,8 @@ void apply_sync_settings_dialog(HWND dlg)
     double step_threshold = 25.0, pulse_fresh = 2000.0;
     int window = 15, chart_window_seconds = chart_window::kDefaultSeconds;
     int calibration_window = 15, calibration_min = 5;
+    double comp_min = 0.0, comp_max = 0.0;
+    bool comp_min_present = false, comp_max_present = false;
     const bool okay = read_dialog_double(dlg, IDC_SET_TARGET_EDIT, target) &&
         read_dialog_double(dlg, IDC_SET_GPSDO_DEADBAND_EDIT, deadband) &&
         read_dialog_double(dlg, IDC_SET_GPSDO_STEP_EDIT, step_threshold) &&
@@ -5676,6 +7538,13 @@ void apply_sync_settings_dialog(HWND dlg)
         read_dialog_int(dlg, IDC_SET_GPSDO_CAL_MIN_EDIT, calibration_min) &&
         read_dialog_int(dlg, IDC_SET_NTP_MEDIAN_EDIT, median) &&
         read_dialog_int(dlg, IDC_SET_CHART_WINDOW_EDIT, chart_window_seconds) &&
+        read_dialog_optional_double(dlg, IDC_SET_COMP_MIN_EDIT, comp_min_present, comp_min) &&
+        read_dialog_optional_double(dlg, IDC_SET_COMP_MAX_EDIT, comp_max_present, comp_max) &&
+        comp_min_present == comp_max_present &&
+        (!comp_min_present ||
+         (comp_min >= -1000.0 && comp_min <= 1000.0 &&
+          comp_max >= -1000.0 && comp_max <= 1000.0 &&
+          comp_max - comp_min >= 0.001)) &&
         target >= -1000.0 && target <= 1000.0 &&
         deadband >= 0.0 && deadband <= 100.0 &&
         step_threshold >= 1.0 && step_threshold <= 1000.0 &&
@@ -5705,8 +7574,9 @@ void apply_sync_settings_dialog(HWND dlg)
                     L"pulse window is 3..64 pulses, NTP median is 1..15 samples, latency is 0..50 ms, "
                     L"rate time constant is 10..600 s, max slew is 1..1000 ppm and chart window "
                     L"is 10..3600 s, step threshold is 1..1000 ms, pulse freshness is "
-                    L"100..60000 ms, and latency calibration window/minimum is 3..64 with min "
-                    L"2..window.",
+                    L"100..60000 ms, latency calibration window/minimum is 3..64 with min "
+                    L"2..window, and the comparison Y limits must be blank on both fields or a "
+                    L"low-below-high pair within -1000..1000 ms.",
                     L"GPSDO sync settings", MB_OK | MB_ICONWARNING);
 #else
         MessageBoxW(dlg,
@@ -5745,6 +7615,12 @@ void apply_sync_settings_dialog(HWND dlg)
     g_rate_time_constant_s.store(rate_tau);
     g_rate_max_adjustment_ppm.store(rate_max_ppm);
     g_chart_window_seconds.store(chart_window_seconds);
+    g_comparison_static_set = comp_min_present;
+    if (comp_min_present)
+    {
+        g_comparison_static_low = comp_min;
+        g_comparison_static_high = comp_max;
+    }
     if (!new_auto)
     {
         g_gpsdo_pulse_latency_ms.store(manual);
@@ -5950,8 +7826,32 @@ LRESULT CALLBACK sync_settings_window_proc(HWND hwnd, UINT message, WPARAM wPara
         add_settings_tooltip(hwnd, chart_label, chart_help);
         add_settings_tooltip(hwnd, chart_edit, chart_help);
         set_edit_int(IDC_SET_CHART_WINDOW_EDIT, g_chart_window_seconds.load());
+        const wchar_t* comp_help =
+            L"Fixed Y-axis limits for the NTP vs GPSDO chart, in milliseconds. Leave both fields "
+            L"blank for automatic scaling (or a pinned scale from the chart's pin Y button). "
+            L"A valid pair snaps to nice ticks and always includes zero; the range must be low "
+            L"below high within -1000..1000 ms.";
+        HWND comp_min_label = create_settings_control(hwnd, L"STATIC", L"Comparison chart Y min, ms (blank = auto):",
+                                SS_NOPREFIX, 0, IDC_SET_COMP_MIN_LABEL, label_x, DP(431),
+                                edit_x - label_x - DP(8), DP(18));
+        HWND comp_min_edit = create_settings_control(hwnd, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
+                                IDC_SET_COMP_MIN_EDIT, edit_x, DP(427), edit_w, DP(23));
+        add_settings_tooltip(hwnd, comp_min_label, comp_help);
+        add_settings_tooltip(hwnd, comp_min_edit, comp_help);
+        HWND comp_max_label = create_settings_control(hwnd, L"STATIC", L"Comparison chart Y max, ms (blank = auto):",
+                                SS_NOPREFIX, 0, IDC_SET_COMP_MAX_LABEL, label_x, DP(458),
+                                edit_x - label_x - DP(8), DP(18));
+        HWND comp_max_edit = create_settings_control(hwnd, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
+                                IDC_SET_COMP_MAX_EDIT, edit_x, DP(454), edit_w, DP(23));
+        add_settings_tooltip(hwnd, comp_max_label, comp_help);
+        add_settings_tooltip(hwnd, comp_max_edit, comp_help);
+        if (g_comparison_static_set)
+        {
+            set_edit_double(IDC_SET_COMP_MIN_EDIT, g_comparison_static_low);
+            set_edit_double(IDC_SET_COMP_MAX_EDIT, g_comparison_static_high);
+        }
         create_settings_control(hwnd, L"STATIC", L"", SS_NOPREFIX, 0, IDC_SET_LEO_NOTE,
-                                label_x, DP(434), client.right - 2 * label_x, DP(20));
+                                label_x, DP(485), client.right - 2 * label_x, DP(20));
         SetTimer(hwnd, 1, 500, nullptr);
         refresh_sync_settings_leo_state(hwnd);
 #endif
@@ -6029,7 +7929,7 @@ void show_sync_settings_dialog(HWND owner)
         return;
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 #if NTP_LEO_ENABLED
-    RECT rect{0, 0, DP(560), DP(500)};
+    RECT rect{0, 0, DP(560), DP(554)};
 #else
     RECT rect{0, 0, DP(560), DP(150)};
 #endif

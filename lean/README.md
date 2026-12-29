@@ -328,7 +328,16 @@ line's color, which is what lets the sub-ppb `fAcc` line remain readable while c
 drift is around -1000 ppb and `tAcc` readable next to the larger pulse `qErr` range.
 The unit for each series is in its legend label. Every axis uses nice 1/2/2.5/5 steps
 with up to ten ticks, always includes zero, and marks zero with a grey dashed
-baseline line. Hovering a chart shows a crosshair with a dot
+baseline line.
+
+Each line chart carries a **pin Y** button at the right end of its legend row:
+clicking it freezes the current scale - the min/max of the points in the selected
+window - so incoming samples never rescale the chart underneath you; click again
+to release back to automatic ranging. The NTP vs GPSDO chart additionally accepts
+fixed limits from **GPSDO & NTP sync settings -> Comparison chart Y min/max, ms**
+(INI `[SyncSettings] ComparisonAxisMinMs` / `ComparisonAxisMaxMs`): a valid pair
+outranks the pin and automatic scaling, snaps to nice ticks and always includes
+zero; while it is active the button shows a disabled `Y fixed`. Hovering a chart shows a crosshair with a dot
 and value tooltip (name, value, sample age) for every visible series; while idle, each
 series' latest reading is tagged at the right edge, so a freshly opened window shows the
 current values immediately.
@@ -613,8 +622,13 @@ PATH the script looks in the default MSYS2 UCRT64 and MINGW64 locations.
 
 ## Attribution and license
 
-Protocol behaviour and NTP UI metrics are based on Jakub Parez's NTP-Client (CTU/VIN),
-which is distributed under the WTFPL. The icon is reused from that repository.
+Thanks to **Jakub Parez**, the original author of the NTP-Client (CTU/VIN) LabWindows/CVI
+gui this project replaces: the protocol behaviour and NTP UI metrics are based on his
+work, and the icon is reused from his repository
+([parezj/NTP-Client](https://github.com/parezj/NTP-Client)), distributed under the WTFPL.
+The legacy CVI/Visual Studio implementation that once lived at the repository root has
+been removed and is no longer maintained here; it remains available in his repository.
+See `LICENSE.txt`.
 The LBE-Mini stream-enable sequence and UBX command behaviour were informed by the
 open-source [wittend/lbe-142x](https://github.com/wittend/lbe-142x) and
 [fantuz/lbgpsdo](https://github.com/fantuz/lbgpsdo) projects; UBX message layouts follow
