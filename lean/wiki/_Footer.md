@@ -1,0 +1,1 @@
+NTP Client (lean) wiki. Source of truth: this repository's src and tests directories. NTP protocol heritage: Jakub Parez / parezj/NTP-Client (WTFPL). GPSDO protocol research: wittend/lbe-142x and fantuz/lbgpsdo.
